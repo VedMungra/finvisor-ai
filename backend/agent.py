@@ -9,6 +9,7 @@ has.
 """
 import concurrent.futures
 import logging
+import math
 import os
 import re
 import threading
@@ -416,6 +417,10 @@ def web_search_node(state: AgentState):
 
 # --- Tools ---
 
+SUMMARY_MAX_PARTS = 12
+SUMMARY_READ_SECONDS = 120
+
+
 @tool
 def summarize_document(source_filename: str, config: RunnableConfig) -> str:
     """
@@ -431,29 +436,34 @@ def summarize_document(source_filename: str, config: RunnableConfig) -> str:
         if not docs:
             return f"Error: Document {source_filename} not found in the database."
 
-        # 2. Batch chunks (approx 20 chunks per batch)
-        batch_size = 20
+        # 2. Split into parts: more pages make longer parts, not more calls to the model
+        batch_size = max(20, math.ceil(len(docs) / SUMMARY_MAX_PARTS))
         batches = [docs[i:i + batch_size] for i in range(0, len(docs), batch_size)]
 
-        llm = get_llm_for_role("synthesis")
+        # The cheaper model reads the parts, and the stronger one writes the summary from its notes.
+        reader, llm = get_llm_for_role("grader"), get_llm_for_role("synthesis")
 
         # 3. Map Step: Summarize each batch concurrently
         def summarize_batch(batch, batch_index):
             text = "\n\n".join(batch)
             prompt = f"Extract the key financial metrics, risks, and strategic updates from the following text excerpt of a larger document. Be concise but comprehensive:\n\n{text}"
             logger.info(f"Summarizing batch {batch_index+1}/{len(batches)}...")
-            res = llm.invoke([HumanMessage(content=prompt)])
+            res = reader.invoke([HumanMessage(content=prompt)])
             return _as_text(getattr(res, "content", res))
 
         results: list = [None] * len(batches)
         failed_batches = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
-            # max_workers=3 to avoid rate limits while still being fast
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        try:
             future_to_index = {
                 executor.submit(summarize_batch, batch, i): i
                 for i, batch in enumerate(batches)
             }
-            for future in concurrent.futures.as_completed(future_to_index):
+            # Whatever isn't read in time is left out, and the summary says so. Waiting longer
+            # would run into the limit on the whole answer and lose everything.
+            done, unfinished = concurrent.futures.wait(future_to_index, timeout=SUMMARY_READ_SECONDS)
+            failed_batches += len(unfinished)
+            for future in done:
                 index = future_to_index[future]
                 try:
                     summary = future.result()
@@ -463,6 +473,8 @@ def summarize_document(source_filename: str, config: RunnableConfig) -> str:
                     continue
                 if summary and summary.strip():
                     results[index] = summary
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
 
         chunk_summaries = [summary for summary in results if summary]
 

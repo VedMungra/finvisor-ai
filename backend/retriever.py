@@ -1,4 +1,4 @@
-"""Document search: a vector search makes a shortlist, then a reranker orders it.
+"""Document search: a vector search and a word search make a shortlist, then a reranker orders it.
 
 Every chunk has a `user_id`: its uploader, or SHARED_OWNER for the bundled samples. All reads go
 through visible_filter(), so one user's documents can't reach another's answers.
@@ -13,6 +13,7 @@ from langchain_core.documents import Document
 
 from search_models import get_cross_encoder_model, get_embeddings_model
 from settings import SHARED_OWNER, UNKNOWN_OWNER, sample_names
+from word_search import word_scores
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("Retriever")
@@ -23,6 +24,7 @@ CHROMA_DB_DIR = os.path.abspath(os.path.expanduser(
     os.getenv("CHROMA_DB_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "chroma_db")
 ))
 COLLECTION_NAME = "tech_documents"
+KEEP_WORD_MATCHES = 2
 
 
 class TwoStageRetriever:
@@ -89,15 +91,28 @@ class TwoStageRetriever:
 
     # --- Search ---
 
+    def _word_matches(self, query: str, where: dict) -> list[Document]:
+        """The passages sharing the most telling words with the query. Reads every passage the
+        user can see, which takes about 0.1 seconds per 1,000."""
+        data = self.vectorstore.get(where=where, include=["documents", "metadatas"])
+        scores = word_scores(query, data["documents"])
+        best = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)[:self.shortlist]
+        return [
+            Document(id=data["ids"][i], page_content=data["documents"][i], metadata=data["metadatas"][i])
+            for i in best if scores[i] > 0
+        ]
+
     def invoke(
         self, query: str, source_filename: Optional[str] = None, user_id: str = SHARED_OWNER
     ) -> list[Document]:
         """Returns the best passages, best first. Never raises: a search failure becomes an empty
         result, which the agent handles by searching the web or saying it doesn't know."""
         try:
-            docs = self.vectorstore.similarity_search(
-                query, k=self.shortlist, filter=self.visible_filter(user_id, source_filename)
-            )
+            where = self.visible_filter(user_id, source_filename)
+            docs = self.vectorstore.similarity_search(query, k=self.shortlist, filter=where)
+            word_matches = self._word_matches(query, where)
+            seen = {doc.id for doc in docs}
+            docs += [doc for doc in word_matches if doc.id not in seen]
         except Exception as e:
             logger.error(f"Vector search failed in '{CHROMA_DB_DIR}': {e}", exc_info=True)
             return []
@@ -111,7 +126,11 @@ class TwoStageRetriever:
             logger.error(f"Reranking failed ({e}); using the vector search order.", exc_info=True)
             return docs[:self.keep]
         ranked = sorted(zip(docs, scores), key=lambda pair: pair[1], reverse=True)
-        return [doc for doc, _ in ranked[:self.keep]]
+        best = [doc for doc, _ in ranked[:self.keep]]
+        # The reranker marks down a long passage that answers in one sentence, so the closest
+        # word matches are always kept.
+        kept = {doc.id for doc in best}
+        return best + [doc for doc in word_matches[:KEEP_WORD_MATCHES] if doc.id not in kept]
 
 
 _retriever_instance = None

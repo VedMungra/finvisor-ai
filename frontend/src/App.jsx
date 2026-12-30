@@ -28,7 +28,8 @@ import './index.css';
 const CHAT_TIMEOUT_MS = 190_000;
 // The server sends something at least every 10s while it works.
 const CHAT_SILENCE_MS = 45_000;
-const INGEST_TIMEOUT_MS = 120_000;
+// A 300-page report takes about a minute to index on a laptop, and longer on a small server.
+const INGEST_TIMEOUT_MS = 600_000;
 const CLEAR_TIMEOUT_MS = 60_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 
