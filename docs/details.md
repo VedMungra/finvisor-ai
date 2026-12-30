@@ -32,6 +32,7 @@ See `backend/.env.example` for the full annotated list. The essentials:
 | `MAX_UPLOAD_MB` | Optional | Upload size cap. Default `25` |
 | `CHAT_TIMEOUT_SECONDS` | Optional | Per-request ceiling on `/chat`. Default `180`; expiry returns 504 |
 | `LLM_TIMEOUT_SECONDS` | Optional | How long to wait for one model provider before trying the next. Default `45` |
+| `GROQ_MAX_REQUEST_CHARS` | Optional | Retrieved text is shortened to keep a Groq request under this size, because Groq's free plan rejects more than 8,000 tokens. Default `18000`; raise it on a paid plan |
 | `CHAT_PER_MINUTE` / `UPLOADS_PER_HOUR` | Optional | Limits per user. Defaults `15` / `30` |
 | `AGENT_MAX_HISTORY_TURNS` | Optional | Earlier turns sent to the model with each question. Default `6` |
 | `LOG_LEVEL` | Optional | Default `INFO` |
@@ -48,6 +49,7 @@ See `backend/.env.example` for the full annotated list. The essentials:
 | `npm run dev` fails with "Cannot find native binding" or `Permission denied` | `node_modules` was copied between operating systems. Delete it and run `npm install` on this machine |
 | Requests take ~40s and logs show `RESOURCE_EXHAUSTED` / `429` | Free-tier quota exhausted; the chain is falling through to a slower provider. This is working as designed — add another provider or wait for the quota window |
 | Answers stop citing sources, or a provider "isn't being used" | Open `/health/providers` with a signed-in user's token |
+| "I couldn't reach any AI provider" | Every provider failed three rounds in a row. Usually the internet connection is dropping; the log says which error each provider gave |
 | Uploads fail but chat works | MongoDB is unreachable. Ingestion still succeeds (chunks are searchable) but the PDF archive and metadata row are skipped, and the response says so |
 
 
@@ -69,16 +71,22 @@ Each chunk is converted into a vector (a 384-dimensional numerical representatio
 - **Re-ingestion is idempotent:** uploading the same file twice replaces your earlier version once the new one is stored, so the vector store never drifts out of sync with the MongoDB metadata layer.
 - **One singleton, no SQLite locks:** ingestion reuses the same live `retriever.py` instance the API uses for queries, preventing the double-connection SQLite locking bug that would otherwise occur.
 
-### Stage 4 — Two-Stage Retrieval (Semantic Search + Reranking)
-When a question arrives, retrieval runs in two stages:
+### Stage 4 — Search by meaning and by words
+When a question arrives, two searches run side by side:
 
-1. **Stage 1 — Bi-Encoder (fast, approximate):** The question is embedded with the same `bge-small-en-v1.5` model and ChromaDB returns the top candidates via cosine similarity. This is fast because it's a single matrix multiplication over pre-computed vectors.
-2. **Stage 2 — Cross-Encoder Reranker (slow, precise):** The top candidates are re-scored by **`ms-marco-MiniLM-L-6-v2`**, a model that jointly encodes the question *and each passage together* to produce a much more accurate relevance score. The results are re-sorted by this score. Cross-encoders are far more accurate than bi-encoders but too slow to run over the whole corpus — this two-stage design gets the precision of a cross-encoder with the speed of a vector search.
+1. **By meaning.** The question is embedded with the same `bge-small-en-v1.5` model and ChromaDB returns the 10 closest passages. **`ms-marco-MiniLM-L-6-v2`**, a cross-encoder that reads the question and a passage together, then ranks those 10 and keeps the best 6. It is more accurate than comparing vectors but too slow to run over every passage.
+2. **By words.** BM25 (`word_search.py`) scores every passage the user can read, with rare words counting most. Its 2 best matches are added without reranking, because the reranker marks down a long passage that answers in one sentence.
 
-### Stage 5 — Grounded Answer Synthesis
-The top re-ranked passages are handed to the LLM synthesis model with a strict prompt that instructs it to answer **only** from that context. No passage, no answer — the model is told to say it doesn't know rather than hallucinate. This is what makes answers factual and citation-worthy instead of confidently wrong.
+### Stage 5 — Answering, and searching again
+The passages go to the answering model, which is told to answer only from them and to cite each one. That is not enough for a full annual report. Asked for the largest liability in American Express's 2022 10-K, an earlier version named long-term debt, because the balance sheet was not among its passages. So the model also has a `search_documents` tool:
 
-> **Why this matches on meaning, not keywords:** because the query and the passages are encoded into the same vector space, a question phrased as *"did revenue grow?"* will match a passage that says *"net sales increased 11% year-over-year"* — even though none of those words appear in the question. Semantic similarity is computed over meaning, not surface text.
+- It writes a new query in the words a report would use, such as "consolidated balance sheets total liabilities".
+- It gets up to 3 whole pages back instead of fragments, so tables arrive complete.
+- If an answer says something is missing after only one search, the graph discards it and searches again with a query reworded by the cheaper model.
+
+The reply is then checked: a citation to a file that was never retrieved is shown as unverified.
+
+> **Why both kinds of search?** Meaning finds *"net sales increased 11%"* for the question *"did revenue grow?"*, although they share no words. Words find the one passage that names a plant, a person or an amount when hundreds of others mean nearly the same thing.
 
 
 ## Architecture notes

@@ -38,15 +38,17 @@ graph TD
     R --> C{Relevant?}
     C -- "yes, or a document<br/>is selected" --> G
     C -- no --> W[Web search] --> G
-    G -- needs a tool --> T[Market data, charts,<br/>page vision, calculator]
+    G -- needs a tool --> T[Search again, market data,<br/>charts, page vision, calculator]
     T --> G
     G --> A[Answer with sources]
 ```
 
 - **LangGraph** runs the steps. Tool calls can loop at most five times, then the agent must answer
   from what it has.
-- **Retrieval has two stages.** `bge-small-en-v1.5` embeddings in ChromaDB make a shortlist, then a
-  cross-encoder ranks it.
+- **Search works by meaning and by words.** `bge-small-en-v1.5` embeddings in ChromaDB make a
+  shortlist that a cross-encoder ranks, and the closest word matches (BM25) are added to it.
+- **It doesn't give up after one search.** The model can search again and read whole pages. An answer
+  that says something is missing after a single search is replaced by another search.
 - **Each job has its own list of model providers.** Grading, answering and vision each try the next
   provider when one fails.
 - **Files live in the database.** Original PDFs and charts are stored in MongoDB GridFS, and Redis
@@ -137,7 +139,8 @@ Scanned PDFs without text are refused.
 10 questions run through the whole agent with `gpt-4.1` on 31 December 2026: 10 passed. Six need the
 right number and a citation, three ask for something the report doesn't say, and one asks for
 investment advice. This is a smoke test: ten passes show that nothing is obviously broken, not how
-often answers are right. Log: `backend/evaluate_answers.out`.
+often answers are right. It was run just before the changes for long PDFs. Log:
+`backend/evaluate_answers.out`.
 
 ### Memory
 Running the two search models with ONNX Runtime at 8 bits instead of PyTorch finds the same
@@ -146,10 +149,15 @@ answering questions, which fits a 512 MB host.
 
 ### Latency
 Measured on an early version that used Groq models since retired, and not repeated since.
-Full round trip for one question: LangGraph routing, tool execution and LLM synthesis. Ten questions were sent to each pathway, and Groq's free-tier limits cut the run short.
+Each figure is the full round trip for one question. Ten questions were sent to each pathway, and
+Groq's free-tier limits cut the run short.
 
 | Pathway | Completed | Average | Median | P95 |
-|
+| --- | --- | --- | --- | --- |
+| Document questions | 10 of 10 | 6.0 s | 5.6 s | 12.2 s |
+| Market data | 3 of 10 | 37.9 s | 28.2 s | 57.7 s |
+
+Web search has no figures, because every run hit the limit. Log: `backend/benchmark_latency.out`.
 
 ## Tests
 
@@ -177,6 +185,7 @@ PyMuPDF, React, Vite and Docker.
 
 ## Next steps
 
-- Add full-length annual reports and many more questions to both evaluations.
+- Add full-length annual reports and many more questions to both evaluations, with questions kept
+  aside that are never used for tuning.
 - Measure latency again.
 - A summary view of user feedback by document.
