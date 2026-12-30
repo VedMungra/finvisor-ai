@@ -1,13 +1,4 @@
-"""
-Authentication API routes: register, login, and profile retrieval.
-
-These are mounted as a sub-router at /auth by api.py. Keeping them in a separate module
-follows the same pattern as the rest of the backend -- db.py for data access, a dedicated
-module for the logic, and api.py as the thin HTTP wiring layer.
-
-Registration and login both return the same response shape: {token, user}. The frontend
-stores the token and immediately has the user profile without a second round trip.
-"""
+"""Authentication API routes: register, login, and profile retrieval."""
 import logging
 import re
 
@@ -96,12 +87,7 @@ def _user_response(user_doc: dict) -> dict:
 
 @router.post("/register")
 def register(request: RegisterRequest):
-    """
-    Creates a new user account and returns a JWT + profile.
-
-    Duplicate emails are caught by the unique index on `users.email` and surfaced as a clear
-    409 rather than a MongoDB DuplicateKeyError 500.
-    """
+    """Creates a new user account and returns a JWT + profile."""
     existing = db.get_user_by_email(request.email)
     if existing:
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
@@ -130,12 +116,7 @@ def register(request: RegisterRequest):
 
 @router.post("/login")
 def login(request: LoginRequest):
-    """
-    Authenticates a user by email + password and returns a JWT + profile.
-
-    The error message is deliberately vague ("Invalid email or password") to avoid confirming
-    whether an email is registered -- enumeration attacks shouldn't be free.
-    """
+    """Authenticates a user by email + password and returns a JWT + profile."""
     _failed_logins.check(request.email)
     user_doc = db.get_user_by_email(request.email)
     if user_doc:

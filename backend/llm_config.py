@@ -1,101 +1,4 @@
-"""
-Multi-Model LLM Configuration: task-based provider routing with automatic fallback.
-
-Why this exists (and why it's more than "pick a provider"):
-Earlier versions of this module picked one provider for all text tasks and one for vision.
-That's simple, but it wastes an important fact: this app's tasks are NOT equally demanding.
-grade_documents_node runs a trivial yes/no relevance classification on every single query;
-generate_node produces the actual "elite financial advisor" answer -- citations, financial
-reasoning, tone -- which is the task quality genuinely matters for; the vision tool does
-multimodal page reading. Routing all three to the same model either overpays for the cheap
-task or underpays for the expensive one.
-
-This module assigns each task a *role* (grader / synthesis / vision), each role an ordered
-chain of providers, and automatically falls back to the next provider in the chain if the
-current one errors (rate limit, quota exhaustion, auth failure, etc.) -- instead of hanging
-through a provider's own retry/backoff or crashing outright. This is exactly the failure mode
-that hit this project directly: three vision calls in quick succession exhausted Gemini's
-free-tier per-minute quota (RESOURCE_EXHAUSTED, limit 5/min) and the request sat retrying for
-nearly a minute. With a fallback chain, that third call would have gone straight to Claude
-instead.
-
-Configuration (comma-separated provider chains, tried left to right):
-    GRADER_PROVIDERS=openai,groq        (default if unset)
-    SYNTHESIS_PROVIDERS=openai,gemini   (default if unset)
-    VISION_PROVIDERS=openai,gemini      (default if unset)
-
-Within a provider, the model is resolved per role, so the grader and the synthesiser do not
-have to share one model id:
-    OPENAI_GRADER_MODEL / OPENAI_SYNTHESIS_MODEL   (role-specific, wins if set)
-    OPENAI_MODEL                                    (provider-wide)
-    built-in defaults: gpt-4.1-mini for grading, gpt-4.1 for synthesis and vision
-The same {PROVIDER}_{ROLE}_MODEL pattern works for every provider (GEMINI_GRADER_MODEL,
-GROQ_SYNTHESIS_MODEL, ...).
-
-Valid provider names are 'gemini', 'claude', 'groq' and 'ollama'. Groq is deliberately absent
-from the vision defaults because the Groq models this app uses have no vision capability;
-Ollama is absent from *all* defaults because it only works if someone is actually running a
-local Ollama daemon -- it is an opt-in you turn on by naming it in a *_PROVIDERS var, never
-something you inherit by accident.
-
-Backward compatible with the older single-provider vars (LLM_PROVIDER, VISION_PROVIDER): if
-the role-specific *_PROVIDERS var isn't set but the corresponding old var is, that becomes a
-single-item chain (i.e. the old exact behavior, no fallback) rather than silently introducing
-fallback someone didn't ask for. Set the new *_PROVIDERS vars to opt into multi-model routing.
-
-
--------------------------------------------------------------------------------------------
-Why fallback alone was not enough (the hardening pass)
--------------------------------------------------------------------------------------------
-A fallback chain only helps if the *chain itself* is sane, and in practice it usually isn't:
-the deployment's env is half-configured, a provider name is misspelled, or the local Ollama
-that the chain depends on isn't running. The original implementation treated every one of
-those as "provider raised an exception -> try the next one", which turned a one-line config
-mistake into a slow, confusing, multi-provider error cascade. Five specific behaviours were
-added to fix that, and each is worth understanding because they are the difference between
-"the app is down and nobody knows why" and "the log says which env var to set":
-
-1. Pre-flight usability checks. A provider whose API key env var is empty cannot possibly
-   succeed. Trying it anyway costs a client construction, a DNS lookup and an HTTP round trip
-   *per request* to learn something we already knew from os.getenv(). Unusable providers are
-   therefore skipped before any network I/O, with one deduplicated log line explaining why.
-   The same applies to Ollama: a ~0.3s TCP connect to its port (result cached for
-   _PROBE_TTL_SECONDS) is far cheaper than letting an HTTP client discover ECONNREFUSED on
-   every call, and it lets us say "Ollama isn't running" instead of surfacing a raw
-   ConnectError from three layers down.
-
-2. Up-front chain validation. `GRADER_PROVIDERS=gemni,groq` used to raise ValueError from the
-   client builder, which the generic `except Exception` swallowed as if Gemini itself had
-   failed -- so a typo silently degraded to the next provider and the log blamed the wrong
-   thing. Unknown names are now detected when the chain is resolved and reported as typos,
-   naming the valid options.
-
-3. Never `raise last_error` when nothing ran. If a chain resolves to zero providers (blank
-   env var, all-typo'd names, every provider unusable) the fallback loop never executes and
-   `last_error` is still None -- `raise None` produces "TypeError: exceptions must derive from
-   BaseException", perfectly masking the actual cause. Every one of those cases now raises a
-   RuntimeError that names the exact env var to set and which providers are currently usable.
-
-4. One bounded retry, on the last provider only. max_retries=0 on the underlying clients is
-   deliberate: a provider's own exponential backoff can hang a request for a minute, and the
-   whole point of a chain is that falling over to the next provider is faster than waiting.
-   But the *last* provider has nothing to fall over to, so a transient 503/overload there used
-   to fail the entire request instantly. It now gets exactly one retry after a short sleep,
-   and only for errors that are clearly transient (overloaded / unavailable / timeout) --
-   never for rate limits (whose reset window is far longer than we can afford to block on),
-   auth failures or connection refusals, none of which get better in 1.5 seconds.
-
-5. Caches that can recover, and are thread-safe. The client caches are read and written from
-   FastAPI's threadpool, so they are guarded by a lock. They are also keyed by the resolved
-   model/base-url rather than just the provider name, and a client is evicted when it fails
-   with an auth or connection error, so a client constructed during a transient bad state
-   (empty key at import time, Ollama not yet up) does not stay poisoned for the process's
-   lifetime.
-
-get_provider_status() exposes all of the above for /health, cheaply and without ever raising,
-because "which provider is actually serving my requests, and why did the other one get
-skipped" is the single most common operational question this module has to answer.
-"""
+"""Multi-Model LLM Configuration: task-based provider routing with automatic fallback."""
 import os
 import base64
 import logging
@@ -108,9 +11,6 @@ logger = logging.getLogger("LLMConfig")
 
 ROLES = ("grader", "synthesis", "vision")
 
-# Ollama is intentionally NOT in any default chain: it only works when a local daemon is
-# running, so inheriting it by default would mean every deployment without Ollama silently
-# carries a dead link in its chain. Name it explicitly in a *_PROVIDERS var to opt in.
 DEFAULT_CHAINS = {
     "grader": ["openai", "groq"],
     "synthesis": ["openai", "gemini"],
@@ -119,9 +19,6 @@ DEFAULT_CHAINS = {
 
 KNOWN_PROVIDERS = ("openai", "gemini", "claude", "groq", "ollama")
 
-# Providers that can actually accept an image. Groq's chat models as used here cannot, so
-# naming groq in VISION_PROVIDERS is a config error we should report rather than discover
-# through a confusing API-side rejection.
 VISION_CAPABLE_PROVIDERS = ("openai", "gemini", "claude", "ollama")
 
 # API-key env vars per provider. Gemini accepts either name (the google-genai client itself
@@ -134,15 +31,6 @@ PROVIDER_KEY_ENV = {
     "ollama": (),  # local daemon, no key
 }
 
-# OpenAI's reasoning-family models (o1/o3/o4, and the GPT-5 line) reject `temperature` with a
-# 400: "Unsupported value: 'temperature' does not support 0 with this model". Every other
-# model this app talks to is set to temperature=0 deliberately -- a financial-advisory answer
-# and a yes/no relevance grade both want determinism, not creativity -- so rather than drop
-# that setting globally we omit the parameter only for the families that refuse it.
-#
-# This is a prefix match on purpose: OpenAI ships dated snapshots (gpt-5.1-2026-01-30) and
-# size variants (gpt-5-mini, o4-mini) under the same family, and a hardcoded list of exact
-# ids would silently stop matching the moment a new snapshot is pinned.
 OPENAI_NO_TEMPERATURE_PREFIXES = ("o1", "o3", "o4", "gpt-5")
 
 
@@ -176,9 +64,6 @@ _ollama_probe = {
     "checked_at": 0.0, "ok": False, "detail": "not probed", "url": None, "models": None,
 }
 
-# Deduplication for "skipping provider X because Y" lines. Without this, a provider that is
-# unusable for a structural reason (empty API key) would emit an identical warning on every
-# single request -- which is noise, and noise is how real warnings get missed.
 _log_once_lock = threading.RLock()
 _logged_once = {}
 
@@ -192,9 +77,7 @@ def _log_once(key: str, message: str, level: int = logging.WARNING):
     logger.log(level, message)
 
 
-# ---------------------------------------------------------------------------
-# Provider chain resolution + validation
-# ---------------------------------------------------------------------------
+# --- Provider chain resolution + validation ---
 
 def _chain_env_var(role: str) -> str:
     return f"{role.upper()}_PROVIDERS"
@@ -219,9 +102,6 @@ def _get_role_provider_chain(role: str) -> list:
     raw = None
 
     if override is not None:
-        # The role-specific var, once set at all, governs -- including when it is set to
-        # blank. See the NOTE below: an explicit blank must not silently fall through to
-        # either the legacy var or the built-in default.
         raw = [p.strip().lower() for p in override.split(",") if p.strip()]
     elif role == "vision" and (os.getenv("VISION_PROVIDER") or "").strip():
         # Backward compatibility with the old single-provider vars.
@@ -230,10 +110,6 @@ def _get_role_provider_chain(role: str) -> list:
         raw = [os.getenv("LLM_PROVIDER").strip().lower()]
 
     if raw is None:
-        # NOTE: an env var that is *set but blank* (VISION_PROVIDERS=) deliberately does NOT
-        # fall through to the default. Blanking a chain is something an operator does on
-        # purpose, and quietly substituting the default would hide that. It resolves to an
-        # empty chain, which _plan_chain() turns into an explicit, actionable error.
         raw = list(DEFAULT_CHAINS[role])
 
     seen = set()
@@ -288,25 +164,14 @@ def _resolve_chain(role: str) -> dict:
     }
 
 
-# ---------------------------------------------------------------------------
-# Usability checks -- "can this provider possibly work right now?", answered without
-# spending a request against it.
-# ---------------------------------------------------------------------------
+# --- Usability checks -- "can this provider possibly work right now?", answered without ---
 
 def _ollama_base_url() -> str:
     return os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 
 
 def _fetch_ollama_tags(url: str):
-    """Returns the list of locally pulled model names, or None if we couldn't find out.
-
-    This is a single local GET /api/tags -- it loads no model, spends no tokens and hits no
-    third party. It is worth the milliseconds because "Ollama is running but the model you
-    configured was never pulled" is otherwise indistinguishable, from the outside, from every
-    other 404, and it is a *very* common state: OLLAMA_MODEL defaults to a name the operator
-    may never have pulled. Returning None on any failure is deliberate -- an unreadable tag
-    list must never be treated as "the model is missing", because that would wrongly disable a
-    working provider."""
+    """Returns the list of locally pulled model names, or None if we couldn't find out."""
     import json
     import urllib.request
 
@@ -322,14 +187,7 @@ def _fetch_ollama_tags(url: str):
 
 
 def _probe_ollama(force: bool = False) -> tuple:
-    """Cheap reachability check for the Ollama daemon. Returns (ok, detail).
-
-    A plain socket connect (plus the local tag list, see _fetch_ollama_tags): no model is
-    loaded, no tokens are spent, and the timeouts are fractions of a second. It exists because
-    ECONNREFUSED discovered by an HTTP client three libraries deep produces a stack trace
-    nobody can act on, whereas "Ollama is not reachable at http://localhost:11434" tells you
-    exactly what to do. The result is cached for _PROBE_TTL_SECONDS so a burst of requests --
-    or a monitoring system hammering /health -- costs one probe, not one per call."""
+    """Cheap reachability check for the Ollama daemon. Returns (ok, detail)."""
     url = _ollama_base_url()
     now = time.monotonic()
     with _probe_lock:
@@ -445,10 +303,7 @@ def _provider_usable(provider: str, role: str = None) -> tuple:
         return True, None
 
 
-# ---------------------------------------------------------------------------
-# Error classification -- log wording *and* retry policy. Getting "which provider failed and
-# why" into one readable line is the main operational need this module has.
-# ---------------------------------------------------------------------------
+# --- Error classification -- log wording *and* retry policy. Getting "which provider failed and ---
 
 def _classify_error(e: Exception) -> str:
     """Rough classification used for log wording and for deciding whether a retry could
@@ -489,10 +344,6 @@ def _classify_error(e: Exception) -> str:
     return "error"
 
 
-# Only these classes of failure can plausibly be fixed by waiting ~1.5 seconds. Rate limits
-# reset on a much longer window (Gemini free tier: per-minute), auth and connection failures
-# are structural, and "model not found" needs an `ollama pull`. Retrying any of those would
-# just add latency to a request that is already going to fail.
 _TRANSIENT_KINDS = ("provider overloaded", "timeout")
 
 
@@ -540,27 +391,10 @@ def _failure_hint(provider: str, kind: str) -> str:
     return ""
 
 
-# ---------------------------------------------------------------------------
-# Per-provider client construction. Cached per (provider, model, base_url) rather than per
-# provider name alone, so that changing GEMINI_MODEL (or pointing OLLAMA_BASE_URL somewhere
-# else) yields a new client instead of silently reusing the old one.
-# ---------------------------------------------------------------------------
+# --- Per-provider client construction. Cached per (provider, model, base_url) rather than per ---
 
 def _role_model(provider: str, role: str, default_env: str, fallback: str) -> str:
-    """Resolves the model id for a (provider, role) pair.
-
-    Role-specific override first (`OPENAI_GRADER_MODEL`), then the provider-wide var
-    (`OPENAI_MODEL`), then the built-in default.
-
-    Why the per-role layer exists at all: this module's entire premise is that the grader
-    (a yes/no relevance classification that runs on *every* query) and the synthesiser (the
-    actual advisory answer) have completely different quality requirements. Routing them to
-    separate provider *chains* achieved that only when the chains named different providers.
-    Once both roles point at OpenAI -- which is the common setup -- a single `OPENAI_MODEL`
-    would put a frontier model on the cheap high-frequency task and quietly multiply the bill
-    for no quality gain. A role-aware model id restores the original intent within one
-    provider.
-    """
+    """Resolves the model id for a (provider, role) pair."""
     role_specific = os.getenv(f"{provider.upper()}_{role.upper()}_MODEL", "").strip()
     if role_specific:
         return role_specific
@@ -569,10 +403,6 @@ def _role_model(provider: str, role: str, default_env: str, fallback: str) -> st
 
 def _text_llm_spec(provider: str, role: str = "synthesis") -> dict:
     if provider == "openai":
-        # gpt-4.1-mini for grading, gpt-4.1 for synthesis. Both support tool calling, native
-        # structured output and images, and both accept temperature=0 (unlike the o-series /
-        # gpt-5 reasoning line -- see OPENAI_NO_TEMPERATURE_PREFIXES). Override with
-        # OPENAI_MODEL, or per role with OPENAI_GRADER_MODEL / OPENAI_SYNTHESIS_MODEL.
         default = "gpt-4.1-mini" if role == "grader" else "gpt-4.1"
         spec = {
             "provider": "openai",
@@ -580,9 +410,6 @@ def _text_llm_spec(provider: str, role: str = "synthesis") -> dict:
         }
         base_url = (os.getenv("OPENAI_BASE_URL") or "").strip()
         if base_url:
-            # Set this to point at Azure OpenAI, a self-hosted gateway, or any
-            # OpenAI-compatible endpoint. Part of the cache key, so switching it rebuilds
-            # the client instead of silently reusing one aimed at the old host.
             spec["base_url"] = base_url
         return spec
     if provider == "gemini":
@@ -709,11 +536,7 @@ def _spec_key(spec: dict) -> tuple:
 
 
 def _get_cached(cache: dict, spec: dict, builder, provider: str, label: str):
-    """Double-checked, lock-guarded cache. The lock matters because FastAPI runs sync route
-    handlers (and agent.py's ThreadPoolExecutor fans out summarisation batches) on a
-    threadpool: without it two threads can race to construct the same client, and dict
-    mutation from multiple threads is exactly the kind of bug that shows up once a month in
-    production and never in dev."""
+    """Double-checked, lock-guarded cache."""
     key = _spec_key(spec)
     with _client_lock:
         client = cache.get(key)
@@ -738,18 +561,7 @@ def _get_cached_vision_llm(provider: str):
 
 
 def _evict_client(provider: str, vision: bool):
-    """Drops a cached client so the next request builds a fresh one.
-
-    Called after auth/connection failures specifically: those are the failures where the
-    cached object may be holding on to state captured from a bad moment (an empty API key
-    read at construction time, a dead HTTP connection pool). Without eviction a process that
-    started before its env was fully populated stays broken until it is restarted, which is
-    exactly the 'it works after a redeploy and nobody knows why' class of bug.
-
-    Evicts *every* cached entry for the provider rather than one spec. Since models are now
-    resolved per role, one provider can hold several clients (an OPENAI_GRADER_MODEL client
-    and an OPENAI_SYNTHESIS_MODEL one). A bad API key invalidates all of them equally, and
-    reconstructing a client is cheap next to leaving a stale one serving traffic."""
+    """Drops a cached client so the next request builds a fresh one."""
     cache = _vision_llm_cache if vision else _text_llm_cache
     with _client_lock:
         for key in [k for k in cache if ("provider", provider) in k]:
@@ -771,22 +583,10 @@ def reset_llm_clients():
     logger.info("LLM client caches cleared.")
 
 
-# ---------------------------------------------------------------------------
-# The chain runner: shared by the text roles and by vision so that chain validation, provider
-# skipping, retry policy and error reporting can't drift apart between the two paths.
-# ---------------------------------------------------------------------------
+# --- The chain runner: shared by the text roles and by vision so that chain validation, provider ---
 
 class LLMChainError(RuntimeError):
-    """Raised when a role's whole provider chain is unusable or every provider failed.
-
-    A distinct type so call sites can tell 'the config/infrastructure is wrong' apart from
-    'the model said something we couldn't parse'. Subclasses RuntimeError so existing
-    `except Exception` handlers keep working.
-
-    `is_config_error` is True when nothing was ever attempted because the chain itself is
-    broken (blank, all typos, no usable provider). That distinction is load-bearing: a
-    degraded retry path can only help if there is *something* to retry against, so callers
-    check the flag rather than pattern-matching on the message text."""
+    """Raised when a role's whole provider chain is unusable or every provider failed."""
 
     def __init__(self, message: str, is_config_error: bool = False):
         super().__init__(message)
@@ -794,11 +594,7 @@ class LLMChainError(RuntimeError):
 
 
 def _unusable_chain_error(plan: dict) -> LLMChainError:
-    """Builds the error we raise instead of `raise last_error` when nothing ever ran.
-
-    Every branch here answers the same question -- 'which env var do I edit?' -- because the
-    situations that get you here (blank chain, typo'd name, missing key, Ollama down) are all
-    config mistakes, and a config mistake deserves a config-shaped error message."""
+    """Builds the error we raise instead of `raise last_error` when nothing ever ran."""
     role = plan["role"]
     env_var = _chain_env_var(role)
     lines = []
@@ -862,11 +658,7 @@ def _plan_chain(role: str) -> dict:
 
 
 def _run_chain(role: str, attempt, vision: bool = False):
-    """Runs `attempt(provider)` against each usable provider in the role's chain, in order.
-
-    Falls back on any error. The last provider in the chain -- and only the last, since the
-    others have somewhere better to go than a sleep -- gets one bounded retry for errors that
-    are clearly transient."""
+    """Runs `attempt(provider)` against each usable provider in the role's chain, in order."""
     plan = _plan_chain(role)
     usable = plan["usable"]
     last_error = None
@@ -922,11 +714,7 @@ def _run_chain(role: str, attempt, vision: bool = False):
     ) from last_error
 
 
-# ---------------------------------------------------------------------------
-# Response normalisation. Chat models return .content as either a plain string or a list of
-# content blocks (Anthropic always does the latter when tools/thinking are involved, Gemini
-# sometimes does). Every consumer in this app wants text, so normalise in one place.
-# ---------------------------------------------------------------------------
+# --- Response normalisation. Chat models return .content as either a plain string or a list of ---
 
 def content_to_text(response) -> str:
     """Best-effort extraction of plain text from a chat-model response. Never raises."""
@@ -958,13 +746,7 @@ def content_to_text(response) -> str:
         return str(response)
 
 
-# ---------------------------------------------------------------------------
-# Structured output. This is the fiddliest part of multi-provider routing: .with_structured_
-# output() is not one feature, it's three (function calling / json_mode / json_schema) with
-# different support per provider AND per model. Groq's Llama models handle tool-call-based
-# schemas well; Ollama's smaller local models frequently emit JSON-ish prose, ignore the
-# schema, or return None. Letting any of that propagate would break grade_documents_node.
-# ---------------------------------------------------------------------------
+# --- Structured output. This is the fiddliest part of multi-provider routing: .with_structured_ ---
 
 def _is_pydantic_model(schema) -> bool:
     try:
@@ -1035,14 +817,7 @@ def _extract_json_object(text: str):
 
 
 def _coerce_to_schema(schema, text: str):
-    """Last-resort parse of a plain-text response into the requested schema.
-
-    Three escalating strategies, because "the model ignored the schema" has three flavours:
-      1. It emitted JSON (possibly fenced, possibly with a preamble)  -> parse it.
-      2. It emitted `field: value` lines                              -> scrape them.
-      3. It emitted a bare answer ("yes")                             -> for a single-field
-         schema, that bare answer IS the value. This is the case that actually matters here:
-         GradeDocuments has exactly one field and small models answer it in one word."""
+    """Last-resort parse of a plain-text response into the requested schema."""
     import re
 
     if not _is_pydantic_model(schema):
@@ -1120,14 +895,7 @@ def _structured_output_prompt(schema, prompt):
 
 
 class _StructuredFallbackLLM:
-    """`.with_structured_output(schema).invoke(prompt)` with two layers of degradation.
-
-    Layer 1 is the native structured-output API of each provider in the chain, in order.
-    Layer 2 -- reached only when *every* provider's native support failed or returned
-    something that doesn't validate -- re-asks in plain text with explicit JSON instructions
-    and parses the answer ourselves. Layer 2 exists because grade_documents_node runs on every
-    single query: a grader that raises takes the whole request down, whereas a grader that
-    degrades to reading "yes" out of a sentence keeps the app answering."""
+    """`.with_structured_output(schema).invoke(prompt)` with two layers of degradation."""
 
     def __init__(self, parent, schema):
         self._parent = parent
@@ -1135,9 +903,6 @@ class _StructuredFallbackLLM:
 
     def _native(self, llm, prompt):
         result = llm.with_structured_output(self._schema).invoke(prompt)
-        # Some providers/models return None or a stray dict instead of the schema type when
-        # the model didn't emit a well-formed tool call. Treat that as a provider failure so
-        # the chain moves on rather than handing agent.py a None to call .binary_score on.
         if result is None:
             raise LLMChainError("structured output returned None (model produced no parseable object)")
         if _is_pydantic_model(self._schema) and not isinstance(result, self._schema):
@@ -1154,9 +919,6 @@ class _StructuredFallbackLLM:
         try:
             return _run_chain(role, lambda p: self._native(_get_cached_text_llm(p, role), prompt))
         except LLMChainError as chain_error:
-            # If the chain itself is unusable (no key, nothing configured) the plain-text
-            # retry cannot work either -- re-raise the actionable config error as-is rather
-            # than burying it under a second, identical failure.
             if getattr(chain_error, "is_config_error", False):
                 raise
             logger.warning(
@@ -1209,12 +971,10 @@ class FallbackLLM:
 
 
 def get_llm_for_role(role: str) -> FallbackLLM:
-    """
-    Returns a FallbackLLM for the given role ("grader", "synthesis" or "vision"), which tries
+    """Returns a FallbackLLM for the given role ("grader", "synthesis" or "vision"), which tries
     each provider in that role's chain in order and falls back automatically on error.
     Construction is lazy and network-free: nothing is validated or connected until a call is
-    actually made, so importing this module never blocks server startup.
-    """
+    actually made, so importing this module never blocks server startup."""
     return FallbackLLM(role)
 
 
@@ -1225,25 +985,10 @@ def get_llm() -> FallbackLLM:
     return get_llm_for_role("synthesis")
 
 
-# ---------------------------------------------------------------------------
-# Vision: message-format differences between providers are handled here so vision_tool.py
-# doesn't need to know which provider it's talking to.
-# ---------------------------------------------------------------------------
+# --- Vision: message-format differences between providers are handled here so vision_tool.py ---
 
 def _build_vision_message(provider: str, prompt_text: str, b64_image: str):
-    """Builds the provider-appropriate multimodal HumanMessage.
-
-    Verified against the pinned integrations (langchain-anthropic 1.5.1,
-    langchain-google-genai 4.3.1, langchain-ollama 1.1.0) by round-tripping a message through
-    each package's own message converter:
-      * Anthropic wants a native {"type": "image", "source": {...base64...}} block.
-      * Gemini and Ollama both accept the OpenAI-style {"type": "image_url", ...} block, and
-        both accept the data-URI either as a bare string or under {"url": ...}. The dict form
-        is used here because it is the shape both libraries document; langchain_ollama splits
-        it on the comma and forwards the base64 payload in its `images` array, which is what
-        the Ollama /api/chat endpoint expects.
-    If a future upgrade breaks one of these, the failure surfaces as a per-provider error in
-    the chain log with the provider named, not as a silent wrong-format request."""
+    """Builds the provider-appropriate multimodal HumanMessage."""
     from langchain_core.messages import HumanMessage
 
     if provider == "claude":
@@ -1261,15 +1006,9 @@ def _build_vision_message(provider: str, prompt_text: str, b64_image: str):
 
 
 def invoke_vision_with_fallback(png_bytes: bytes, prompt_text: str):
-    """
-    Sends a rendered page image + question to the vision provider chain, trying each in
-    order and falling back automatically on error (rate limit, quota, auth, etc.).
-    Returns (response_text, provider_name_that_succeeded).
-
-    Raises LLMChainError (a RuntimeError) if the chain is unusable or every provider failed --
-    vision_tool.py catches that and returns it to the agent as a readable string, because a
-    LangGraph tool must never raise.
-    """
+    """Sends a rendered page image + question to the vision provider chain, trying each in order and
+    falling back automatically on error (rate limit, quota, auth, etc.). Returns (response_text,
+    provider_name_that_succeeded)."""
     if not png_bytes:
         raise LLMChainError("No image bytes supplied to the vision provider chain.")
 
@@ -1292,20 +1031,11 @@ def invoke_vision_with_fallback(png_bytes: bytes, prompt_text: str):
     return _run_chain("vision", attempt, vision=True)
 
 
-# ---------------------------------------------------------------------------
-# Operational visibility
-# ---------------------------------------------------------------------------
+# --- Operational visibility ---
 
 def get_provider_status() -> dict:
-    """
-    Reports, per role, which providers are configured and which are actually usable right now.
-    Surfaced by /health.
-
-    Deliberately cheap and deliberately safe: it inspects env vars and (for Ollama) reuses the
-    short-lived TCP probe cache. It never sends a request to an LLM API, never spends quota,
-    and never raises -- a health endpoint that can 500 because the health check itself blew up
-    is worse than no health endpoint.
-    """
+    """Reports, per role, which providers are configured and which are actually usable right now.
+    Surfaced by /health."""
     try:
         providers = {}
         for provider in KNOWN_PROVIDERS:

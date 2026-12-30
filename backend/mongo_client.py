@@ -1,36 +1,4 @@
-"""
-Shared MongoDB connection.
-
-Why this exists:
-Both db.py (document metadata + feedback collections) and mongo_storage.py (GridFS file
-storage) need a MongoDB connection to the same database. A single shared, lazily-created
-client/database handle avoids opening two independent connections for the same database.
-
-Retry-with-backoff on connect:
-On flaky networks (campus/hostel Wi-Fi doing DNS interception or TLS inspection is a common
-culprit), the very first connection attempt to Atlas can fail with a transient DNS timeout or
-SSL handshake error even though the network recovers a few seconds later. Without retries,
-that one bad attempt crashes the whole FastAPI startup (db.init_db() runs in an @app.on_event
-("startup") handler, so an unhandled exception there takes the whole app down) -- forcing a
-manual Ctrl+C and restart every time the network blips. Retrying a few times with a short
-delay before giving up handles the common transient case automatically instead of making that
-the user's job.
-
-The backoff is capped rather than purely exponential. Uncapped doubling from a 3 second base
-spends 3 + 6 + 12 = 21 seconds sleeping before giving up, on top of four 8-second server
-selection timeouts -- a request or a startup can sit there for the better part of a minute
-with nothing in the log explaining the delay. Capping each delay at RETRY_DELAY_CAP_SECONDS
-bounds the worst case, and _worst_case_wait_seconds() below turns that bound into a number
-that is logged up front, so anyone watching the terminal knows how long the retry loop can
-possibly take before it fails.
-
-Thread safety:
-FastAPI runs sync endpoint functions in a threadpool, so get_db() can be called concurrently
-by several requests before the connection exists. Without a lock, each of those threads sees
-`_db is None` and builds its own MongoClient -- several connection pools to the same server,
-all but one of them orphaned (and never closed) once the last writer wins the `_client`
-global. The lock makes the first caller connect while the rest wait and reuse the result.
-"""
+"""Shared MongoDB connection."""
 import os
 import time
 import threading
@@ -77,9 +45,6 @@ def get_db():
     retry-with-backoff on transient connection failures (see module docstring)."""
     global _client, _db
 
-    # Fast path: once connected, every subsequent call is a plain global read with no lock
-    # contention. Assignment to `_db` below happens only after the connection is verified, so
-    # a non-None `_db` seen here is always a fully usable handle.
     if _db is not None:
         return _db
 
@@ -88,10 +53,6 @@ def get_db():
         if _db is not None:
             return _db
 
-        # Resolved at call time rather than import time so that a load_dotenv() running after
-        # this module is imported is still honoured -- otherwise a perfectly correct .env can
-        # be ignored purely because of module import order, and the app quietly talks to
-        # localhost instead of the configured server.
         uri = os.getenv("MONGODB_URI") or MONGODB_URI
         db_name = os.getenv("MONGODB_DB_NAME") or MONGODB_DB_NAME
 
@@ -100,9 +61,6 @@ def get_db():
             client = None
             try:
                 client = MongoClient(uri, serverSelectionTimeoutMS=SERVER_SELECTION_TIMEOUT_MS)
-                # Force a round trip now (a lightweight admin command) so connection problems
-                # surface here -- where we can retry -- rather than on whatever query happens
-                # to run first later.
                 client.admin.command("ping")
 
                 _client = client

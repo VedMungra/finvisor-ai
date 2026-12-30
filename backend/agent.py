@@ -1,27 +1,4 @@
-"""
-Self-Reflective LangGraph Agent with Web Search and Memory.
-
-Graph shape (and why it looks like this):
-
-    START -> prepare -> [retrieve -> grade_documents -> (web_search)?]? -> generate
-                            ^                                              |  ^
-                            |                                              v  |
-                            +------ (fast-path recovery) ------------  tools --+
-                                                                           |
-                                                                    force_answer -> END
-
-`prepare` exists for two reasons. First, MemorySaver keeps a checkpoint per thread_id, so a
-second turn on the same conversation starts with the *previous* turn's `context`,
-`web_search_required` and tool-loop counter still in state; every run must reset those or a
-follow-up question silently answers itself out of stale context. Second, it is the only place
-that can both write state and be followed by a conditional edge, which is what the
-market-data fast path (see should_take_fast_path) needs.
-
-The `tools -> generate` cycle is bounded (see MAX_TOOL_LOOPS): an unbounded cycle is how a
-model that keeps re-requesting the same tool turns into an uncaught GraphRecursionError and a
-500 from /chat. When the budget runs out the graph routes to `force_answer`, which produces a
-real answer from whatever the tools already returned rather than raising.
-"""
+"""Self-Reflective LangGraph Agent with Web Search and Memory."""
 import os
 import re
 import threading
@@ -64,9 +41,6 @@ class AgentState(TypedDict):
     sources: list
     # The document scope filter (if any)
     source_filename: str
-    # How many times the tools node has run during *this* invocation. Bounds the
-    # generate <-> tools cycle; reset by prepare_node on every run so it can't accumulate
-    # across turns that share a thread_id (and therefore a checkpoint).
     tool_loops: int
     # True while this run is on the retrieval-skipping market-data fast path. Cleared as soon
     # as we fall back to retrieval so the fallback can only ever happen once.
@@ -80,25 +54,10 @@ class GradeDocuments(BaseModel):
     binary_score: str = Field(description="Documents are relevant to the question, 'yes' or 'no'")
 
 
-# ---------------------------------------------------------------------------
-# Message-content normalisation
-#
-# `.content` is NOT reliably a string. Anthropic (and Gemini, and any provider returning
-# multi-part responses through langchain-core's content-block support) return a *list* of
-# blocks -- e.g. [{"type": "text", "text": "..."}, {"type": "tool_use", ...}]. Calling
-# .strip() / .lower() on that raises AttributeError, which is exactly how the grader's
-# fallback path used to crash the whole graph run whenever structured output failed on a
-# Claude-backed provider. Every read of `.content` in this module goes through _as_text().
-# ---------------------------------------------------------------------------
+# --- Message-content normalisation ---
 
 def _as_text(content: Any) -> str:
-    """Flattens any LangChain message content shape into a plain string.
-
-    Handles the three shapes seen in practice: a plain string, a list of dict content
-    blocks, and a list of block objects exposing a `.text` attribute. Anything else is
-    stringified rather than raising -- a grader that mis-parses a weird response is
-    recoverable, a grader that throws takes down the request.
-    """
+    """Flattens any LangChain message content shape into a plain string."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -126,13 +85,7 @@ def _message_text(message: Any) -> str:
 
 
 def _latest_question(messages: Sequence[BaseMessage]) -> str:
-    """Returns the most recent human turn as plain text.
-
-    Deliberately scans backwards for a HumanMessage instead of blindly taking
-    messages[-1]: on the fast-path recovery route (see should_continue) the graph re-enters
-    retrieve_node *after* the model has already appended an AIMessage, so messages[-1] is no
-    longer the user's question at that point.
-    """
+    """Returns the most recent human turn as plain text."""
     for message in reversed(list(messages or [])):
         if isinstance(message, HumanMessage):
             return _message_text(message).strip()
@@ -141,11 +94,6 @@ def _latest_question(messages: Sequence[BaseMessage]) -> str:
     return ""
 
 
-# Heavy clients (LLM, embedding/reranker models, search tool) are constructed lazily on first
-# use instead of at import time. Loading the embedding + cross-encoder models eagerly blocks
-# uvicorn from binding its port until they finish, which trips Render's port-scan timeout on
-# slower/free instances. Deferring construction lets the server start immediately and pay that
-# cost on the first real request instead.
 def get_primary_llm():
     """The 'synthesis' role (see llm_config.py), used by api.py's /suggest_questions endpoint. grade_documents_node and generate_node use
     get_llm_for_role() directly for the 'grader' and 'synthesis' roles respectively --
@@ -157,14 +105,7 @@ _web_search_tool = None
 _web_search_unavailable = False
 
 def get_web_search_tool():
-    """Returns the Tavily web search tool, or None if it cannot be constructed.
-
-    TavilySearch raises at *construction* time when TAVILY_API_KEY is missing, so the old
-    eager `TavilySearch(max_results=3)` turned "no web-search key configured" into a hard
-    500 on every query that fell through to web search. Web search is a fallback path, not a
-    hard requirement: if it is unavailable we log once, return None, and let web_search_node
-    hand generate() an empty context so the model can honestly say it lacks the information.
-    """
+    """Returns the Tavily web search tool, or None if it cannot be constructed."""
     global _web_search_tool, _web_search_unavailable
     if _web_search_tool is not None:
         return _web_search_tool
@@ -184,24 +125,7 @@ def get_web_search_tool():
         return None
 
 
-# ---------------------------------------------------------------------------
-# Market-data fast path
-#
-# The full pipeline (ChromaDB similarity search -> cross-encoder rerank -> grader LLM call)
-# runs before generate() on *every* query, including ones that obviously cannot be answered
-# from an uploaded document -- "plot Apple's 6-month chart" has no answer in a PDF, it needs
-# the yfinance tool. Paying for a vector search, a rerank and a grader round-trip first was
-# measured at roughly a minute on the market-data path, and it burns grader quota for nothing.
-#
-# The classifier below is deliberately lopsided: a false negative just means the query takes
-# the old (correct, slower) route, while a false positive would send a document question to
-# generate() with no context. So it requires an affirmative market-data signal AND the absence
-# of any word suggesting the user means an uploaded document, and it never fires when the
-# question is scoped to a source_filename -- scoped questions keep the exact routing they had
-# (see decide_to_generate for why that matters). As a final safety net, should_continue routes
-# a fast-pathed query that produced no tool call at all back into retrieval, so even a false
-# positive still gets a correct answer, just one extra LLM call slower.
-# ---------------------------------------------------------------------------
+# --- Market-data fast path ---
 
 ENABLE_MARKET_FAST_PATH = os.getenv("ENABLE_MARKET_FAST_PATH", "1").strip().lower() not in ("0", "false", "no")
 
@@ -250,14 +174,7 @@ def should_take_fast_path(question: str, source_filename: Optional[str]) -> bool
 
 
 def prepare_node(state: AgentState):
-    """Normalises the incoming question and resets all per-run state.
-
-    Every key the downstream nodes read is written here, so nothing reads a key that was
-    never initialised (the old code did `state["question"]` / `state["context"]` on paths
-    where neither had been written yet) and nothing inherits a value from the previous turn
-    on the same thread_id -- MemorySaver would otherwise carry the last turn's retrieved
-    context and tool-loop count straight into this one.
-    """
+    """Normalises the incoming question and resets all per-run state."""
     question = _latest_question(state.get("messages", []))
     source_filename = state.get("source_filename")
     fast_path = should_take_fast_path(question, source_filename)
@@ -335,13 +252,7 @@ def _source_label(source: dict) -> str:
 
 
 def retrieve_node(state: AgentState, config: RunnableConfig):
-    """Retrieves context from ChromaDB based on the current question.
-
-    Returns an empty context instead of raising if the vector store is unavailable: an empty
-    context is a state the rest of the graph already understands (grade_documents_node routes
-    it to web search, or generate() honestly reports it has nothing), whereas an exception
-    here would surface as a 500.
-    """
+    """Retrieves context from ChromaDB based on the current question."""
     question = state.get("question") or _latest_question(state.get("messages", []))
     source_filename = state.get("source_filename")
     logger.info(f"Retrieving local context for: '{question}' in scope: '{source_filename}'...")
@@ -350,9 +261,6 @@ def retrieve_node(state: AgentState, config: RunnableConfig):
     user_id = (config.get("configurable") or {}).get("user_id") or SHARED_OWNER
     update: dict = {"question": question, "search_query": search_query, "fast_path": False}
 
-    # If we got here via the fast-path fallback, the model has already appended a "no data"
-    # AIMessage that is about to be superseded. Drop it so the final history contains one
-    # answer rather than a retracted non-answer followed by the real one.
     if state.get("fast_path"):
         messages = list(state.get("messages", []))
         if messages:
@@ -364,9 +272,6 @@ def retrieve_node(state: AgentState, config: RunnableConfig):
         retriever = get_retriever_instance()
         docs = retriever.invoke(search_query, source_filename, user_id)
         
-        # If querying within a document, the user's specific question (e.g. "fetch macroeconomic news")
-        # might retrieve chunks that don't actually mention the company name, causing the LLM to
-        # fail to use external tools. We inject a baseline identity chunk to guarantee context.
         if source_filename:
             identity_docs = retriever.invoke("What company, organization, or entity is the primary subject of this document?", source_filename, user_id)
             if identity_docs:
@@ -386,14 +291,7 @@ def retrieve_node(state: AgentState, config: RunnableConfig):
     return update
 
 def grade_documents_node(state: AgentState):
-    """
-    Determines whether the retrieved documents are relevant to the question.
-
-    Uses the 'grader' role (a fast, cheap provider chain) rather than the 'synthesis' role, since this is a simple, high-frequency binary
-    classification that runs on every single query. Reserving the higher-quality/rate-limited
-    synthesis model for the answer generation step (where reasoning quality actually matters)
-    means the two tasks don't compete for the same provider's quota.
-    """
+    """Determines whether the retrieved documents are relevant to the question."""
     logger.info("Grading document relevance...")
     question = state.get("search_query") or state.get("question", "")
     context = state.get("context", "") or ""
@@ -420,15 +318,8 @@ def grade_documents_node(state: AgentState):
         fallback_prompt = prompt + "\nRespond ONLY with 'yes' or 'no'."
         try:
             res = grader_llm.invoke(fallback_prompt)
-            # _as_text(), not .strip() on .content directly: providers that return content
-            # blocks (Claude in particular) hand back a list here, and the bare .strip()
-            # this used to do raised AttributeError and killed the whole run.
             grade = _as_text(getattr(res, "content", res)).strip().lower()
         except Exception as inner:
-            # Both grading attempts failed -- every provider in the grader chain is down or
-            # rate-limited. Treat the retrieved documents as relevant rather than dropping
-            # the user into a web search they didn't ask for: we already have context in
-            # hand, and generate() can decide for itself whether it answers the question.
             logger.error(f"Grader unavailable ({inner}); assuming retrieved documents are relevant.")
             return {"web_search_required": False}
 
@@ -440,12 +331,7 @@ def grade_documents_node(state: AgentState):
         return {"web_search_required": True}
 
 def web_search_node(state: AgentState):
-    """Searches the web for the answer when local documents fail.
-
-    Every failure mode here (no API key, invalid key, network error, rate limit) degrades to
-    an empty context rather than an exception. generate() reads an empty context as "I have
-    nothing to work from" and says so, which is a far better outcome than a 500.
-    """
+    """Searches the web for the answer when local documents fail."""
     question = state.get("search_query") or state.get("question", "")
     search_tool = get_web_search_tool()
     if search_tool is None:
@@ -463,11 +349,6 @@ def web_search_node(state: AgentState):
     results_list = docs.get('results', []) if isinstance(docs, dict) else docs
     if not isinstance(results_list, list):
         results_list = []
-    # Tavily also returns its own AI-synthesized short answer under 'answer' when available --
-    # this is often more directly on-topic than the raw scraped results, which can occasionally
-    # match on the wrong sense of a query's keywords (e.g. a generic word in the question
-    # matching an unrelated page) and return irrelevant junk. Prioritizing the synthesized
-    # answer, and skipping any raw result with empty content, keeps the context focused.
     tavily_answer = docs.get('answer') if isinstance(docs, dict) else None
     logger.info(f"Tavily returned {len(results_list)} result(s) for query: '{question}'. Has synthesized answer: {bool(tavily_answer)}")
 
@@ -510,9 +391,6 @@ def calculator(expression: str) -> str:
     expression = re.sub(r"[$€£₹]", "", expression)
     expression = re.sub(r"(\d+(?:\.\d+)?)\s*%(?!\s*[\d(.])", r"(\1/100)", expression)
     try:
-        # Empty local/global dicts: without them numexpr resolves bare names against the
-        # *calling frame's* namespace, so a malformed expression can silently pick up one of
-        # this module's globals instead of failing.
         result = numexpr.evaluate(expression, local_dict={}, global_dict={}).item()
         if isinstance(result, bool):
             # numexpr happily evaluates comparisons, so prose like "this is not math" comes
@@ -530,18 +408,7 @@ import io
 import json
 import redis
 
-# ---------------------------------------------------------------------------
-# Redis cache: optional, lazily connected, never fatal.
-#
-# This used to call redis_client.ping() at module scope. That makes `import agent` -- and
-# therefore uvicorn's startup -- block for the full socket timeout whenever Redis is
-# unreachable but not actively refusing connections (a hung container, a firewalled host,
-# a DNS black hole). Connecting on first *use* with an explicit short timeout keeps the
-# existing "cache is optional" semantics while moving the cost off the import path. A failed
-# connection is remembered for a cooldown window so we don't re-pay the timeout on every
-# single tool call, but it is retried afterwards so a Redis that comes up later starts
-# getting used again without a restart.
-# ---------------------------------------------------------------------------
+# --- Redis cache: optional, lazily connected, never fatal ---
 
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379")
 REDIS_TIMEOUT_SECONDS = float(os.getenv("REDIS_TIMEOUT_SECONDS", "1.0"))
@@ -606,21 +473,10 @@ def _cache_delete(key: str) -> None:
         logger.warning(f"Failed to delete Redis cache key '{key}': {e}")
 
 
-# ---------------------------------------------------------------------------
-# yfinance helpers.
-#
-# yfinance scrapes a public endpoint; it is rate-limited, and its response shapes have moved
-# between versions. Every tool below funnels through these so a data-source hiccup produces a
-# useful string for the model rather than an exception -- a raised exception inside a @tool
-# aborts the tool call and, without handling, the graph run.
-# ---------------------------------------------------------------------------
+# --- yfinance helpers ---
 
 def _safe_ticker_info(ticker: str) -> dict:
-    """Fetches yfinance's .info dict, returning {} instead of raising.
-
-    `.info` performs a live HTTP fetch on attribute access and can raise (rate limit,
-    HTML instead of JSON, delisted symbol) or return an unusable stub.
-    """
+    """Fetches yfinance's .info dict, returning {} instead of raising."""
     try:
         info = yf.Ticker(ticker).info
     except Exception as e:
@@ -630,12 +486,7 @@ def _safe_ticker_info(ticker: str) -> dict:
 
 
 def _extract_close_series(hist):
-    """Pulls a usable closing-price series out of a yfinance history frame, or None.
-
-    'Close' is not guaranteed: some periods/versions return 'Adj Close' only, and a
-    MultiIndex column layout shows up when yfinance decides the request was multi-ticker.
-    Indexing hist['Close'] blindly raises KeyError inside the tool.
-    """
+    """Pulls a usable closing-price series out of a yfinance history frame, or None."""
     if hist is None:
         return None
     try:
@@ -656,12 +507,7 @@ def _extract_close_series(hist):
 
 
 def _news_item_fields(item: Any) -> tuple:
-    """Returns (title, summary) for a yfinance news item across its various shapes.
-
-    Older yfinance put 'title'/'summary' at the top level of each item; newer versions nest
-    them under 'content'. `item["content"]["title"]` raises KeyError/TypeError on whichever
-    shape the installed version doesn't use, so try both.
-    """
+    """Returns (title, summary) for a yfinance news item across its various shapes."""
     if not isinstance(item, dict):
         return "", ""
     title = ""
@@ -704,15 +550,7 @@ def _fx_rate(source: str, target: str) -> Optional[float]:
 
 
 def _summarize_price_series(ticker: str, period: str, closes, currency: Optional[str] = None) -> str:
-    """Condenses a closing-price series into the handful of numbers an analyst would quote.
-
-    The tool used to hand the model nothing but a chart id. Since the model cannot see the
-    PNG, being told to "write an analysis of this chart" left it with no data, so it produced
-    hedged filler ("if the chart shows an upward trend, that may indicate..."). Returning the
-    actual start/end/high/low figures alongside the id means the required prose is grounded in
-    real numbers -- and the numbers come from the same series the chart was drawn from, so the
-    text and the image can never disagree.
-    """
+    """Condenses a closing-price series into the handful of numbers an analyst would quote."""
     try:
         first = float(closes.iloc[0])
         last = float(closes.iloc[-1])
@@ -735,10 +573,6 @@ def _summarize_price_series(ticker: str, period: str, closes, currency: Optional
         return ""
 
 
-# Instruction appended to a successful chart generation. Deliberately verbose: with the old
-# one-line "You MUST include this exact tag" some providers replied with the tag and nothing
-# else, and since api.py strips the tag out before returning, the user saw a completely empty
-# message next to the image.
 def _chart_success_message(chart_id: str, price_summary: str = "") -> str:
     return (
         f"Chart successfully generated (chart id: {chart_id}).\n"
@@ -757,14 +591,7 @@ def _chart_success_message(chart_id: str, price_summary: str = "") -> str:
 
 
 def _chart_still_exists(chart_id: str) -> bool:
-    """True if the cached chart id still resolves to a stored chart.
-
-    The chart id is cached in Redis for 600s but the PNG it points at lives in MongoDB
-    GridFS. Those two stores have independent lifetimes: wipe Mongo (fresh container,
-    dropped database) while Redis still holds the key and the cached id resolves to nothing,
-    so api.py's load_chart() returns None and the frontend renders a broken image. Verifying
-    before serving from cache turns that into a cheap regeneration instead.
-    """
+    """True if the cached chart id still resolves to a stored chart."""
     try:
         import mongo_storage
         checker = getattr(mongo_storage, "chart_exists", None)
@@ -882,11 +709,6 @@ def get_stock_fundamentals(ticker: str) -> str:
     try:
         info = _safe_ticker_info(ticker)
 
-        # Explicit parentheses: `and` binds tighter than `or`, so the un-parenthesised
-        # original read as `not info or (A and B)` even though it scans left-to-right as
-        # `(not info or A) and B`. The parenthesised form below is the intended meaning --
-        # bail out only when there is no data at all, or when *neither* price field is
-        # present -- and it no longer depends on the reader knowing Python's precedence.
         if not info or ('regularMarketPrice' not in info and 'previousClose' not in info):
             return (f"Error: Could not retrieve fundamental data for ticker {ticker}. "
                     f"The symbol may be invalid, or the data provider may be rate-limiting.")
@@ -1015,11 +837,6 @@ def calculate_intrinsic_value(ticker: str, growth_rate: float = 0.10, discount_r
             return ("Error: growth_rate, discount_rate and terminal_growth_rate must all be "
                     "numbers expressed as decimals (e.g. 0.10 for 10%).")
 
-        # The Gordon-growth terminal value divides by (discount_rate - terminal_growth_rate).
-        # Equal rates are a ZeroDivisionError; a terminal growth rate above the discount rate
-        # is worse than an error -- it silently flips the denominator negative and produces a
-        # confidently-stated negative "intrinsic value". Both are modelling mistakes, not
-        # data problems, so reject them with an explanation the model can relay.
         if discount_rate <= 0:
             return f"Error: discount_rate must be greater than 0 (got {discount_rate}). Rates are decimals, e.g. 0.10 for 10%."
         if terminal_growth_rate < 0:
@@ -1135,15 +952,6 @@ def summarize_document(source_filename: str, config: RunnableConfig) -> str:
             res = llm.invoke([HumanMessage(content=prompt)])
             return _as_text(getattr(res, "content", res))
 
-        # Results are collected into a pre-sized list indexed by batch number, not appended in
-        # completion order. as_completed() yields whichever batch finishes first, so appending
-        # scrambled the document: the reduce step below was being handed section summaries in
-        # essentially random order, and it dutifully wrote an "executive summary" whose
-        # narrative jumped around the report.
-        #
-        # Each future is also resolved inside its own try/except. future.result() re-raises
-        # whatever the worker threw, so one rate-limited batch out of twenty used to abort the
-        # entire summary. A summary missing one section (and saying so) beats no summary.
         results: list = [None] * len(batches)
         failed_batches = 0
         with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
@@ -1202,12 +1010,6 @@ from vision_tool import analyze_document_visually
 tools = [calculator, plot_stock_chart, get_stock_fundamentals, compare_stocks, get_news_sentiment,
          calculate_intrinsic_value, analyze_document_visually, summarize_document]
 
-# handle_tool_errors is set explicitly rather than left to the default so it can't be lost to a
-# library default change, and so tools defined in *other* modules are covered too:
-# analyze_document_visually lives in vision_tool.py and lets llm_config's vision fallback chain
-# raise when every provider fails. Without this, that exception would escape the tools node and
-# abort the whole run; with it, the model receives the error as a ToolMessage and can explain
-# the failure or try another approach.
 def _format_tool_error(e: Exception) -> str:
     logger.warning(f"Tool call raised: {e}")
     return (f"Error: that tool failed with: {e}. Do not retry it with identical arguments -- "
@@ -1216,34 +1018,14 @@ def _format_tool_error(e: Exception) -> str:
 _tool_node = ToolNode(tools, handle_tool_errors=_format_tool_error)
 
 
-# ---------------------------------------------------------------------------
-# Tool-loop budget.
-#
-# `generate -> tools -> generate` is a cycle with no natural termination: a model that keeps
-# emitting tool calls (a common failure mode when a tool returns an error string it doesn't
-# know how to recover from) runs until LangGraph's recursion limit trips and raises
-# GraphRecursionError, which nothing caught, so /chat returned a 500 and a stack trace.
-#
-# Two independent guards now exist. The explicit budget below stops the cycle *inside* the
-# graph and routes to force_answer_node, which turns whatever the tools already produced into
-# a real answer. The recursion limit set on the compiled graph (and the GraphRecursionError
-# handler around invoke) is the backstop for anything the budget doesn't anticipate.
-# ---------------------------------------------------------------------------
+# --- Tool-loop budget ---
 
 MAX_TOOL_LOOPS = int(os.getenv("AGENT_MAX_TOOL_LOOPS", "5"))
-# Worst case node count for one run: prepare, generate (fast path), retrieve, grade,
-# web_search, generate, then MAX_TOOL_LOOPS x (tools, generate), then force_answer. The
-# headroom below covers that with room to spare.
 GRAPH_RECURSION_LIMIT = int(os.getenv("AGENT_RECURSION_LIMIT", str(2 * MAX_TOOL_LOOPS + 15)))
 
 
 def tools_node(state: AgentState, config: RunnableConfig):
-    """Runs the prebuilt ToolNode and increments the per-run tool-loop counter.
-
-    `config` is accepted and forwarded rather than dropped: LangGraph threads its runtime
-    (store, injected arguments, callbacks) through the config, and ToolNode raises
-    "Missing required config key" if it is invoked without it.
-    """
+    """Runs the prebuilt ToolNode and increments the per-run tool-loop counter."""
     result = _tool_node.invoke(state, config)
     update = dict(result) if isinstance(result, dict) else {"messages": result}
     update["tool_loops"] = state.get("tool_loops", 0) + 1
@@ -1264,10 +1046,6 @@ If the question involves math or financial metrics, explicitly show the formula 
 CRITICAL: You MUST cite the source of your information.
 After every sentence that relies on the context, add [Source: <label>], copying the label from the "Source:" line above that text exactly, including the page if it has one."""
 
-# Clarifies the boundary between "don't know" (a document fact you weren't given) and "go
-# fetch it" (live market data a tool can retrieve). Without this the don't-know rule above
-# makes the model refuse market-data questions on the fast path, where context is empty by
-# design.
 _TOOL_GUIDANCE = """
 LIVE MARKET DATA: The retrieved context is static text from uploaded documents. Anything that requires *current* market data -- prices, price charts, valuation multiples, fundamentals, news sentiment, or a DCF valuation -- must be fetched by calling the appropriate tool rather than guessed at or refused. The "say you don't know" rule above governs facts that should have come from the documents; it does not apply to data you can simply look up with a tool.
 
@@ -1323,15 +1101,7 @@ def _sendable_history(messages: Sequence[BaseMessage]) -> list:
 
 
 def generate_node(state: AgentState):
-    """
-    Generates the final answer using the retrieved context.
-
-    Uses the 'synthesis' role (Gemini by default, falling back to Claude) -- this is the
-    task where reasoning quality, citation discipline, and financial-advisor tone actually
-    matter, as opposed to grade_documents_node's simple binary classification. Keeping this
-    on its own provider chain, separate from the 'grader' role, means a burst of grading
-    calls can't exhaust the quota this step needs.
-    """
+    """Generates the final answer using the retrieved context."""
     logger.info("Synthesizing answer...")
     context = state.get("context", "") or ""
 
@@ -1345,9 +1115,6 @@ def generate_node(state: AgentState):
     try:
         response = get_llm_for_role("synthesis").bind_tools(tools).invoke(messages)
     except Exception as e:
-        # Every provider in the synthesis chain failed (see llm_config.FallbackLLM, which
-        # re-raises the last error once the chain is exhausted). Returning an honest message
-        # keeps /chat at 200 with an explanation instead of a 500 with a stack trace.
         logger.error(f"Synthesis failed on every configured provider: {e}", exc_info=True)
         return {"messages": [AIMessage(content=(
             "I'm unable to generate an answer right now -- every configured language-model "
@@ -1358,9 +1125,7 @@ def generate_node(state: AgentState):
     return {"messages": [response]}
 
 
-# ---------------------------------------------------------------------------
-# Tool-budget exhaustion
-# ---------------------------------------------------------------------------
+# --- Tool-budget exhaustion ---
 
 def _collect_tool_findings(messages: Sequence[BaseMessage], limit_chars: int = 12000) -> str:
     """Flattens every ToolMessage in the history into plain text for a final synthesis pass."""
@@ -1376,14 +1141,7 @@ def _collect_tool_findings(messages: Sequence[BaseMessage], limit_chars: int = 1
 
 
 def _answer_from_findings(messages: Sequence[BaseMessage], question: str, context: str, reason: str) -> str:
-    """Produces a final answer from data the tools already returned, without calling tools.
-
-    Rebuilt as a fresh two-message conversation (system + question) rather than replaying the
-    accumulated history on purpose. At the point this runs, the history usually ends with an
-    assistant message carrying unanswered tool_calls, and most providers reject a request
-    whose tool_use block has no matching tool_result -- replaying it would swap one crash for
-    another. Flattening the tool output into text sidesteps the tool-call protocol entirely.
-    """
+    """Produces a final answer from data the tools already returned, without calling tools."""
     findings = _collect_tool_findings(messages)
 
     prompt = (
@@ -1469,11 +1227,6 @@ def should_continue(state: AgentState) -> Literal["tools", "retrieve", "force_an
         logger.info(f"Calling tool: {name} (loop {tool_loops + 1}/{MAX_TOOL_LOOPS})...")
         return "tools"
 
-    # Safety net for the market-data fast path: if we skipped retrieval on a hunch and the
-    # model then answered without touching a single tool, the hunch was probably wrong (this
-    # was a document question after all). Fall back into the full retrieval pipeline rather
-    # than returning a context-free answer. retrieve_node clears `fast_path`, so this can
-    # only ever fire once per run.
     if state.get("fast_path") and state.get("tool_loops", 0) == 0:
         logger.info("Fast path produced no tool call -- falling back to the full retrieval pipeline.")
         return "retrieve"
@@ -1482,18 +1235,7 @@ def should_continue(state: AgentState) -> Literal["tools", "retrieve", "force_an
 
 # Conditional routing logic for web search
 def decide_to_generate(state: AgentState) -> Literal["generate", "web_search"]:
-    """
-    Determines whether to generate an answer, or route to web search.
-
-    Web search is intentionally skipped whenever the question is scoped to a specific
-    uploaded document (source_filename is set). If a user has explicitly selected "ask about
-    this PDF," silently substituting an unrelated web search result for that document's own
-    content is a worse failure mode than the model saying "I don't have that information in
-    this document" -- e.g. a vague "summarize this report" query can fail the relevance
-    grader (broad summary requests don't always match narrow retrieved chunks well) and
-    previously fell through to a generic web search that returned completely unrelated
-    articles. Scoped questions always go straight to generate() with whatever was retrieved.
-    """
+    """Determines whether to generate an answer, or route to web search."""
     if state.get("web_search_required", False) and not state.get("source_filename"):
         return "web_search"
     else:
@@ -1555,21 +1297,7 @@ _compiled_app = workflow.compile(checkpointer=memory)
 
 
 class _ResilientAgentApp:
-    """Thin wrapper around the compiled graph that bounds and contains runaway runs.
-
-    It does exactly two things beyond delegating to the graph:
-
-      1. Applies GRAPH_RECURSION_LIMIT to every invocation, so the limit is a property of the
-         agent rather than something each caller (api.py, benchmark_latency.py) has to
-         remember to pass in its config.
-      2. Converts a GraphRecursionError into a real answer. The in-graph tool budget should
-         reach force_answer_node long before the recursion limit trips, but "should" is doing
-         a lot of work in a graph with cycles -- and the failure mode without this is a
-         stack trace surfacing to the user as an HTTP 500.
-
-    Every other attribute (.stream, .get_state, .get_graph, ...) passes straight through, so
-    the object remains a drop-in for the compiled graph it wraps.
-    """
+    """Thin wrapper around the compiled graph that bounds and contains runaway runs."""
 
     def __init__(self, graph, max_threads: int = 200):
         self._graph = graph
@@ -1592,9 +1320,6 @@ class _ResilientAgentApp:
             self._graph.checkpointer.delete_thread(old)
 
     def __getattr__(self, name):
-        # __getattr__ only fires for attributes normal lookup missed. Guard `_graph` itself
-        # so a partially-constructed instance raises AttributeError rather than recursing
-        # infinitely into this method.
         if name == "_graph":
             raise AttributeError(name)
         return getattr(self._graph, name)
@@ -1635,8 +1360,5 @@ class _ResilientAgentApp:
             return {"messages": cleaned + [AIMessage(content=answer)]}
 
 
-# `app` is what api.py imports (`from agent import app as agent_app`). It keeps the compiled
-# graph's interface; `graph` below exposes the raw CompiledStateGraph for anything that needs
-# it directly (visualisation, tests).
 graph = _compiled_app
 app = _ResilientAgentApp(_compiled_app)

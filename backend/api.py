@@ -1,48 +1,8 @@
-"""
-HTTP layer for the Finvisor RAG financial advisor.
-
-This module is deliberately thin: it owns request/response shapes, input validation, and
-*failure translation* -- turning "a dependency is down" or "the model produced nothing
-useful" into something the React frontend can render. The actual work (retrieval, relevance
-grading, web search, tool calls, answer synthesis) all lives behind agent.py's compiled
-LangGraph app.
-
-Three conventions in here are load-bearing and easy to "fix" by accident:
-
-1. Every endpoint is a plain `def`, never `async def`. The agent invocation, the embedding /
-   cross-encoder models, ChromaDB, PyMongo and every LLM SDK call in this codebase are
-   blocking. FastAPI runs plain `def` endpoints in a worker threadpool, so one slow chat
-   request doesn't stall the event loop for every other connected client. Converting these
-   to `async def` without making every call inside them genuinely awaitable would serialize
-   the entire server behind the slowest request -- strictly worse than what's here.
-
-2. The frontend treats a handful of response shapes as a hard contract (see App.jsx):
-   /chat -> {response, chart_base64}, /documents -> {documents}, /suggest_questions ->
-   {questions: [q1, q2]}, /ingest -> {message, chunk_count}. Fields may be *added*; nothing
-   may be renamed or removed. Several of the guarantees below (always a non-empty
-   `response`, always exactly two questions) exist specifically so the frontend never has to
-   defend against a half-shaped payload.
-
-3. Nothing in this file should be able to take the process down. Startup tolerates an
-   unreachable MongoDB, /health never raises, and any unhandled error is converted to clean
-   JSON. A RAG app whose vector store still works is far more useful than one that refused
-   to boot because a metadata database was briefly unreachable.
-"""
+"""HTTP layer for the Finvisor RAG financial advisor."""
 
 import os
 import logging
 
-# Logging is configured *before* the heavy application imports below, and the ordering is
-# deliberate. agent.py, ingest.py and retriever.py each call logging.basicConfig() at import
-# time; basicConfig is a no-op once the root logger already owns a handler, so whichever
-# module happens to import first wins the format/level and the other calls silently do
-# nothing. api.py is the process entrypoint, so configuring here -- before those imports --
-# makes this the configuration that actually takes effect and reduces the other three calls
-# to the no-ops they were always assumed to be.
-#
-# force=True is intentionally NOT used: it would also tear down handlers installed by
-# uvicorn's own logging config when running under `uvicorn api:app`, which is how this is
-# actually deployed.
 LOG_LEVEL = (os.getenv("LOG_LEVEL") or "INFO").strip().upper()
 logging.basicConfig(
     level=getattr(logging, LOG_LEVEL, logging.INFO),
@@ -56,10 +16,6 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 from dotenv import load_dotenv
 
-# agent.py also calls load_dotenv(), but api.py reads its own configuration (CORS origins,
-# upload limits, timeouts) at import time and can't rely on a transitive import having
-# already populated os.environ. load_dotenv() is idempotent and never overrides variables
-# that are already set, so calling it here as well is free.
 load_dotenv()
 
 import base64
@@ -86,13 +42,7 @@ from auth_routes import router as auth_router
 import db
 
 
-# ---------------------------------------------------------------------------
-# Configuration
-#
-# Every tunable is read from the environment with a safe default and a defensive parse: a
-# typo'd numeric env var should log a warning and fall back, not crash the import and take
-# the whole service down before it ever binds a port.
-# ---------------------------------------------------------------------------
+# --- Configuration ---
 
 def _int_env(name: str, default: int) -> int:
     raw = os.getenv(name)
@@ -125,22 +75,11 @@ DEFAULT_CORS_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
 MAX_UPLOAD_MB = _int_env("MAX_UPLOAD_MB", 25)
 MAX_UPLOAD_BYTES = MAX_UPLOAD_MB * 1024 * 1024
 
-# The ingestion pipeline only understands text: PDFs go through pypdf, everything else is
-# decoded and fed to the Markdown splitter. Anything else (images, archives, office
-# documents) would either explode or silently ingest garbage, so reject it up front.
 ALLOWED_UPLOAD_EXTENSIONS = {".pdf", ".md", ".txt"}
 
-# A chat request can legitimately take a long time (retrieval + grading + optional web
-# search + tool calls + synthesis, each with provider fallback). These caps exist so a hung
-# provider surfaces as a clear 504 instead of a browser tab spinning forever.
 CHAT_TIMEOUT_SECONDS = _float_env("CHAT_TIMEOUT_SECONDS", 180.0)
 SUGGEST_TIMEOUT_SECONDS = _float_env("SUGGEST_TIMEOUT_SECONDS", 90.0)
 
-# Blocking work is submitted to a *dedicated* pool rather than run inline in FastAPI's own
-# threadpool. When a request times out, the underlying LLM/network call cannot actually be
-# cancelled -- the thread keeps running until the provider gives up. Isolating those
-# orphaned threads here means they can't slowly exhaust the threadpool FastAPI needs to
-# serve everything else (including /health).
 API_WORKER_THREADS = max(1, _int_env("API_WORKER_THREADS", 8))
 
 # /health must answer quickly even when MongoDB is unreachable, so its probe uses its own
@@ -160,14 +99,7 @@ _blocking_executor = ThreadPoolExecutor(
 
 
 def _run_with_timeout(fn: Callable[[], Any], timeout: float, what: str) -> Any:
-    """
-    Runs a blocking callable with a wall-clock deadline, raising a 504 when it expires.
-
-    Note the honest limitation: `future.cancel()` cannot stop work that has already started,
-    so the abandoned call keeps running to completion in the background. That's an
-    acceptable trade -- the client gets a clear, timely answer instead of an open socket,
-    and the leaked work is confined to the dedicated executor above.
-    """
+    """Runs a blocking callable with a wall-clock deadline, raising a 504 when it expires."""
     future = _blocking_executor.submit(fn)
     try:
         return future.result(timeout=timeout)
@@ -182,16 +114,8 @@ def _run_with_timeout(fn: Callable[[], Any], timeout: float, what: str) -> Any:
 
 
 def _dependency_error(exc: Exception, what: str) -> HTTPException:
-    """
-    Maps an exception from a downstream dependency onto a status code the frontend can
-    reason about.
-
-    The distinction that matters to a user is "the service is temporarily unable to do this"
-    (503 -- retrying later might work, and the message says what to check) versus "something
-    is actually broken in the code" (500). Rate limits, exhausted quotas, missing API keys
-    and unreachable databases are all the former, and they are by far the most common
-    failure modes in this app -- free-tier LLM quotas run out constantly.
-    """
+    """Maps an exception from a downstream dependency onto a status code the frontend can reason
+    about."""
     message = str(exc)
     lowered = message.lower()
 
@@ -227,25 +151,10 @@ def _dependency_error(exc: Exception, what: str) -> HTTPException:
     return HTTPException(status_code=500, detail=f"{what}: {message[:500]}")
 
 
-# ---------------------------------------------------------------------------
-# CORS
-#
-# The previous configuration was allow_origins=["*"] together with
-# allow_credentials=True. That combination is invalid per the Fetch/CORS spec -- a browser
-# refuses to honour a wildcard Access-Control-Allow-Origin on a credentialed request -- so
-# it fails in exactly the situation it was meant to cover. The fix is to echo back an
-# explicit allowlist, which is also what any real deployment wants.
-# ---------------------------------------------------------------------------
+# --- CORS ---
 
 def _resolve_cors_config() -> tuple:
-    """
-    Reads the comma-separated CORS_ORIGINS variable and returns (origins, allow_credentials).
-
-    "*" is still supported as an explicit opt-in for throwaway/demo deployments, but it
-    forces allow_credentials=False, because that pairing is the only spec-legal way to use a
-    wildcard. Nothing in this app authenticates via cookies today, so wildcard mode is
-    functional -- it just can't silently pretend to support credentials.
-    """
+    """Reads the comma-separated CORS_ORIGINS variable and returns (origins, allow_credentials)."""
     raw = os.getenv("CORS_ORIGINS")
     if raw is None or not raw.strip():
         raw = DEFAULT_CORS_ORIGINS
@@ -264,31 +173,11 @@ def _resolve_cors_config() -> tuple:
 CORS_ORIGINS, CORS_ALLOW_CREDENTIALS = _resolve_cors_config()
 
 
-# ---------------------------------------------------------------------------
-# Application lifespan
-#
-# Replaces the deprecated @app.on_event("startup") hook, which recent Starlette releases
-# have removed outright.
-# ---------------------------------------------------------------------------
+# --- Application lifespan ---
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """
-    Startup is intentionally *best-effort*.
-
-    Previously db.init_db() ran unguarded in a startup event, so a transiently unreachable
-    MongoDB took down the entire API -- including /documents and /chat, neither of which
-    needs Mongo to answer, since retrieval is served by ChromaDB. Now a failure here is
-    logged loudly and the server carries on; the endpoints that genuinely need Mongo fail
-    individually with a 503 that says so, and mongo_client.py will reconnect lazily the
-    moment the database comes back.
-
-    The cheap reachability probe in front of init_db() matters for boot time:
-    mongo_client.get_db() deliberately retries with backoff (about 11 seconds) because a flaky
-    network is usually worth waiting out on a real query. It is *not* worth blocking the
-    port on at boot, so we only pay for init_db() when a 1.5s ping says the database is
-    actually there.
-    """
+    """Startup is intentionally *best-effort*."""
     logger.info(
         f"CORS allowed origins: {CORS_ORIGINS} (credentials={'on' if CORS_ALLOW_CREDENTIALS else 'off'})"
     )
@@ -324,16 +213,7 @@ app = FastAPI(title="Financial Advisor AI API", lifespan=lifespan)
 app.include_router(auth_router, prefix="/auth")
 
 
-# ---------------------------------------------------------------------------
-# Middleware
-#
-# Ordering here is subtle and deliberate: Starlette applies user middleware in reverse
-# registration order, so the LAST one added is the outermost. The error trap is registered
-# first (making it inner) and CORS second (outermost) so that CORS headers are still
-# attached to the JSON error responses the trap produces. With the reverse order, a browser
-# would see a CORS failure instead of the actual error message -- which is precisely how
-# "the backend is returning nothing" bugs become unreadable in the frontend console.
-# ---------------------------------------------------------------------------
+# --- Middleware ---
 
 @app.middleware("http")
 async def error_trap(request: Request, call_next):
@@ -391,21 +271,14 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 
 
-# ---------------------------------------------------------------------------
-# Health
-# ---------------------------------------------------------------------------
+# --- Health ---
 
 _health_probe_client = None
 
 
 def _mongodb_status() -> str:
-    """
-    Returns "up"/"down" for MongoDB without ever raising and without borrowing
-    mongo_client.py's retrying connection (which can block for several seconds
-    by design). The probe client is created once and reused -- constructing a MongoClient
-    does no I/O, and reusing it lets PyMongo's topology monitor notice on its own when the
-    server comes back.
-    """
+    """Returns "up"/"down" for MongoDB without ever raising and without borrowing mongo_client.py's
+    retrying connection (which can block for several seconds by design)."""
     global _health_probe_client
     try:
         if _health_probe_client is None:
@@ -426,17 +299,7 @@ def _mongodb_status() -> str:
 
 
 def _chroma_status() -> str:
-    """
-    Returns "up"/"down" for the vector store without loading any models.
-
-    ChromaDB here is embedded and persisted to a local directory, so there is no server to
-    ping. If the retriever has already been constructed by an earlier request we ask it for
-    a single row (cheap, no embedding work). If it hasn't, we deliberately do NOT construct
-    it: get_retriever_instance() loads the bge embedding model *and* the cross-encoder
-    reranker, which takes seconds and hundreds of MB -- exactly what a health check must
-    never do. In that case the presence of a readable persistence directory is the best
-    honest signal available.
-    """
+    """Returns "up"/"down" for the vector store without loading any models."""
     try:
         import retriever as _retriever_module
         instance = _retriever_module._retriever_instance
@@ -459,24 +322,8 @@ def _chroma_status() -> str:
 
 @app.get("/health")
 def health():
-    """
-    Liveness/readiness probe for container orchestrators, uptime monitors and the developer
-    who just wants to know which dependency is broken.
-
-    Contract: this must never raise and must never be slow. All three sub-probes swallow
-    their own exceptions and are individually bounded, so the endpoint always returns 200
-    with a per-dependency verdict rather than failing outright -- "the API is alive but
-    MongoDB is down" is a far more actionable answer than a connection error.
-
-    `providers.ok` says whether every role has a usable model provider; /health/providers has the
-    detail. By far the most common way this app "breaks" is not a crash but a
-    provider silently dropping out of a chain -- an exhausted free-tier quota, an empty
-    ANTHROPIC_API_KEY, an Ollama model that was configured but never pulled. Those all
-    degrade quietly via the fallback chain, so without somewhere to look you only find out
-    by reading logs. llm_config.get_provider_status() makes no network calls to hosted
-    providers and is itself wrapped so it cannot throw, which keeps the "never slow, never
-    raises" contract intact.
-    """
+    """Liveness/readiness probe for container orchestrators, uptime monitors and the developer who
+    just wants to know which dependency is broken."""
     return {
         "status": "ok",
         "mongodb": _mongodb_status(),
@@ -501,9 +348,7 @@ def health_providers(user: dict = Depends(get_current_user)):
     return _provider_status()
 
 
-# ---------------------------------------------------------------------------
-# Chat
-# ---------------------------------------------------------------------------
+# --- Chat ---
 
 class ChatRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=16000)
@@ -535,15 +380,7 @@ _CHART_ID_TICKER_RE = re.compile(r"^([A-Za-z][A-Za-z0-9.\-]{0,9})_[0-9a-fA-F]{6,
 
 
 def _message_text(content: Any) -> str:
-    """
-    Flattens a LangChain message's `content` into plain text.
-
-    Content is not reliably a string. Anthropic returns a list of typed blocks (text,
-    thinking, tool_use); Gemini and Groq sometimes return a list of bare strings; a
-    tool-calling turn can carry no text at all. The original code assumed every list element
-    was a dict with a "type" key and crashed with AttributeError on the string case, so this
-    handles all four shapes and ignores any block that isn't user-facing prose.
-    """
+    """Flattens a LangChain message's `content` into plain text."""
     if content is None:
         return ""
     if isinstance(content, str):
@@ -557,9 +394,6 @@ def _message_text(content: Any) -> str:
             if isinstance(block, str):
                 parts.append(block)
             elif isinstance(block, dict):
-                # Explicit text blocks first; the second branch catches providers that emit
-                # a "text" key without the canonical type marker. Thinking/tool_use blocks
-                # have no "text" key and are correctly skipped.
                 if block.get("type") == "text" and isinstance(block.get("text"), str):
                     parts.append(block["text"])
                 elif isinstance(block.get("text"), str):
@@ -583,15 +417,7 @@ def _find_chart_ids(text: str) -> List[str]:
 
 
 def _strip_chart_tags(text: str) -> str:
-    """
-    Removes all <chart> tags (matched or stray) and tidies the hole they leave behind.
-
-    Removing a tag from the middle of a sentence otherwise leaves "and  for Microsoft." or a
-    dangling " ." -- and a tag on its own line leaves a triple blank line that markdown
-    renders as a gap. The cleanup passes are skipped entirely when there was no tag to
-    remove, so an ordinary answer is returned byte-for-byte as the model wrote it and
-    markdown indentation (code blocks, nested lists) can't be disturbed.
-    """
+    """Removes all <chart> tags (matched or stray) and tidies the hole they leave behind."""
     text = text or ""
     if "<" not in text or "chart" not in text.lower():
         return text.strip()
@@ -609,15 +435,8 @@ def _strip_chart_tags(text: str) -> str:
 
 
 def _current_turn_messages(messages: List[Any]) -> List[Any]:
-    """
-    Narrows the checkpointed message history down to just this turn: everything after the
-    most recent human message.
-
-    This matters because the graph is compiled with a MemorySaver checkpointer, so
-    final_state["messages"] contains the *entire* conversation for that thread_id. Scanning
-    all of it for a chart tag would happily resurface a chart generated three questions ago
-    and attach it to an unrelated answer.
-    """
+    """Narrows the checkpointed message history down to just this turn: everything after the most
+    recent human message."""
     last_human_index = -1
     for index, message in enumerate(messages):
         if getattr(message, "type", None) == "human":
@@ -692,18 +511,8 @@ NO_ANSWER_FALLBACK = (
 
 @app.post("/chat")
 def chat(request: ChatRequest, user: dict = Depends(get_current_user)):
-    """
-    Runs one turn of the agent graph and returns {"response", "chart_base64", "sources",
-    "unverified_citations"}.
-
-    `response` is guaranteed to be a non-empty string. That guarantee is not cosmetic: when
-    a question is answered purely by the charting tool, the model frequently emits nothing
-    but the `<chart>ID</chart>` tag it was instructed to include. Stripping the tag then left
-    an empty string, and the frontend rendered an empty chat bubble above the image -- the
-    answer looked broken even though the chart was perfect. The tag is now stripped, the
-    chart is still returned, and a useful sentence is substituted in place of the prose the
-    model didn't write.
-    """
+    """Runs one turn of the agent graph and returns {"response", "chart_base64", "sources",
+    "unverified_citations"}."""
     user_id = user["user_id"]
     _chat_limit.spend(user_id)
     logger.info(
@@ -738,16 +547,10 @@ def chat(request: ChatRequest, user: dict = Depends(get_current_user)):
     messages = (final_state or {}).get("messages") or []
     turn_messages = _current_turn_messages(messages)
 
-    # Collect chart ids from the whole turn, not just the final message: the tool's own
-    # output carries the id too, which is what lets us still return the image when the model
-    # forgets to echo the tag it was told to include.
     chart_ids: List[str] = []
     for message in turn_messages:
         chart_ids.extend(_find_chart_ids(_message_text(getattr(message, "content", None))))
 
-    # Walk backwards for the last AI message that actually contains prose. The final message
-    # in the state can be a tool result, or an AI message whose content is nothing but tool
-    # calls / a chart tag, in which case the real answer is the message before it.
     ai_text = ""
     for message in reversed(turn_messages):
         if getattr(message, "type", None) != "ai":
@@ -763,10 +566,6 @@ def chat(request: ChatRequest, user: dict = Depends(get_current_user)):
         # the closing answer is talking about.
         chart_id = chart_ids[-1]
         try:
-            # Charts are generated in-memory and stored in MongoDB (see agent.py's
-            # plot_stock_chart tool + mongo_storage.save_chart) rather than written to local
-            # disk, so they survive an ephemeral filesystem and don't get picked up as a
-            # source-file change by uvicorn's --reload watcher.
             chart_bytes = load_chart(chart_id)
             if chart_bytes:
                 chart_base64 = base64.b64encode(chart_bytes).decode("utf-8")
@@ -828,19 +627,10 @@ def chat(request: ChatRequest, user: dict = Depends(get_current_user)):
     }
 
 
-# ---------------------------------------------------------------------------
-# Documents (ChromaDB-backed)
-# ---------------------------------------------------------------------------
+# --- Documents (ChromaDB-backed) ---
 
 def _retriever():
-    """
-    Returns the shared retriever, translating construction failures into a 503.
-
-    The first call is slow by design -- it loads the embedding model and the cross-encoder
-    reranker lazily (see agent.py) rather than at import time, so uvicorn can bind its port
-    immediately. If that construction fails (corrupt Chroma directory, model download
-    blocked) the honest answer is "this dependency is unavailable", not a 500.
-    """
+    """Returns the shared retriever, translating construction failures into a 503."""
     try:
         return get_retriever_instance()
     except Exception as e:
@@ -927,15 +717,7 @@ class SuggestedQuestions(BaseModel):
 
 
 def _normalise_questions(result: Any, filename: str) -> List[str]:
-    """
-    Coerces whatever the structured-output call returned into exactly two non-empty strings.
-
-    The frontend renders `questions[0]` and `questions[1]` unconditionally, so a model that
-    returns one question (or three, or a dict instead of the pydantic object -- all of which
-    happen across the provider chain in llm_config.py) would break the UI. Padding with
-    document-specific generics keeps the contract intact and still gives the user something
-    worth clicking.
-    """
+    """Coerces whatever the structured-output call returned into exactly two non-empty strings."""
     raw = getattr(result, "questions", None)
     if raw is None and isinstance(result, dict):
         raw = result.get("questions")
@@ -964,15 +746,7 @@ def suggest_questions(
     filename: str = Query(..., min_length=1, description="The name of the document"),
     user: dict = Depends(get_current_user),
 ):
-    """
-    Suggests two starter questions for a specific uploaded document.
-
-    Note the `except HTTPException: raise` before the generic handler. Without it, the 404
-    raised below for an unknown document was caught by the bare `except Exception` and
-    re-raised as a 500 -- so "you asked about a document that isn't ingested" was reported
-    to the client as "the server is broken". Every endpoint in this module now re-raises
-    HTTPException first for the same reason.
-    """
+    """Suggests two starter questions for a specific uploaded document."""
     _chat_limit.spend(user["user_id"])
     try:
         docs = _retriever().chunks_of(filename, user["user_id"])
@@ -1011,25 +785,10 @@ Context:
     return {"questions": _normalise_questions(result, filename)}
 
 
-# ---------------------------------------------------------------------------
-# Ingestion
-# ---------------------------------------------------------------------------
+# --- Ingestion ---
 
 def _sanitise_upload_filename(raw_name: Optional[str]) -> str:
-    """
-    Validates the client-supplied filename and returns a safe basename.
-
-    The filename is not decoration: it becomes the ChromaDB `source` metadata value, the
-    GridFS key for the original PDF bytes, and the unique key of the Mongo metadata
-    document. `UploadFile.filename` is also Optional -- a multipart part without a filename
-    parameter yields None, and the old code called `.lower()` on it immediately, so a
-    slightly malformed upload produced an AttributeError and a 500.
-
-    Path separators are rejected rather than silently stripped. Nothing here writes uploads
-    to disk today, so `../` isn't an exploit *yet*; but a filename that quietly changes
-    meaning between what the user sent and what is stored is a bug waiting to happen the
-    moment someone reintroduces a filesystem path, so it's refused explicitly.
-    """
+    """Validates the client-supplied filename and returns a safe basename."""
     name = (raw_name or "").strip()
     if not name:
         raise HTTPException(
@@ -1061,15 +820,7 @@ def _sanitise_upload_filename(raw_name: Optional[str]) -> str:
 
 
 def _decode_text_upload(content: bytes, filename: str) -> str:
-    """
-    Decodes a non-PDF upload to text without ever raising UnicodeDecodeError.
-
-    A stray binary or Windows-encoded file used to reach `content.decode("utf-8")` unguarded
-    and surface as a 500, which tells the user nothing. Real-world .md/.txt files exported
-    from Windows tooling are frequently cp1252 rather than UTF-8, so those are decoded rather
-    than refused; genuinely binary payloads (detected via NUL bytes, which never appear in
-    text) are refused with a message that explains what to do instead.
-    """
+    """Decodes a non-PDF upload to text without ever raising UnicodeDecodeError."""
     if b"\x00" in content:
         raise HTTPException(
             status_code=415,
@@ -1094,15 +845,7 @@ def _decode_text_upload(content: bytes, filename: str) -> str:
 
 @app.post("/ingest")
 def ingest_document(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
-    """
-    Chunks, embeds and stores an uploaded document, returning {"message", "chunk_count"}.
-
-    Failure policy: ChromaDB is the only hard dependency here, because it's what retrieval
-    actually reads. MongoDB stores the original PDF bytes (for vision_tool.py) and the
-    metadata row behind /documents/stats -- valuable, but losing them doesn't make the
-    document unsearchable. So a MongoDB outage degrades this endpoint (with the caveat
-    surfaced in `message`) instead of failing an ingestion that otherwise fully succeeded.
-    """
+    """Chunks, embeds and stores an uploaded document, returning {"message", "chunk_count"}."""
     _ingest_limit.spend(user["user_id"])
     filename = _sanitise_upload_filename(getattr(file, "filename", None))
     logger.info(f"Received document for ingestion: {filename}")
@@ -1113,9 +856,6 @@ def ingest_document(file: UploadFile = File(...), user: dict = Depends(get_curre
     except Exception:
         pass
 
-    # Reject oversized bodies before pulling them into memory. `size` is populated by
-    # Starlette for most clients; the capped read below is the authoritative check for the
-    # ones where it isn't.
     declared_size = getattr(file, "size", None)
     if isinstance(declared_size, int) and declared_size > MAX_UPLOAD_BYTES:
         raise HTTPException(
@@ -1159,9 +899,6 @@ def ingest_document(file: UploadFile = File(...), user: dict = Depends(get_curre
                        "supported by the text pipeline.",
             )
 
-        # Keep the original bytes in MongoDB (not local disk -- see mongo_storage.py)
-        # so vision_tool.py can re-render specific pages later, and so uploads survive
-        # a Render redeploy or running more than one backend instance.
         try:
             save_pdf(filename, content, user["user_id"])
         except Exception as e:
@@ -1206,9 +943,7 @@ def ingest_document(file: UploadFile = File(...), user: dict = Depends(get_curre
     return {"message": message, "chunk_count": chunk_count}
 
 
-# ---------------------------------------------------------------------------
-# Feedback + stats (MongoDB-backed)
-# ---------------------------------------------------------------------------
+# --- Feedback + stats (MongoDB-backed) ---
 
 class FeedbackRequest(BaseModel):
     thread_id: str = Field(..., min_length=1)
@@ -1221,12 +956,10 @@ class FeedbackRequest(BaseModel):
 
 @app.post("/feedback")
 def submit_feedback(request: FeedbackRequest, user: dict = Depends(get_current_user)):
-    """
-    Records a thumbs up/down on a specific answer. This is the feedback loop referenced in
-    the README: reviewing a stream of (question, answer, rating, comment) rows over time is
-    how you'd spot systematic weak points -- e.g. consistently poor ratings on questions
-    about a specific document or ticker -- rather than relying on anecdote.
-    """
+    """Records a thumbs up/down on a specific answer. This is the feedback loop referenced in the
+    README: reviewing a stream of (question, answer, rating, comment) rows over time is how you'd
+    spot systematic weak points -- e.g. consistently poor ratings on questions about a specific
+    document or ticker -- rather than relying on anecdote."""
     if request.rating not in ("up", "down"):
         raise HTTPException(status_code=422, detail="rating must be 'up' or 'down'")
 
@@ -1250,16 +983,9 @@ def submit_feedback(request: FeedbackRequest, user: dict = Depends(get_current_u
 
 @app.get("/documents/stats")
 def document_stats(user: dict = Depends(get_current_user)):
-    """Returns per-document metadata (chunk counts, upload times, whether vision analysis
-    is available) from MongoDB -- distinct from /documents, which only lists filenames
-    present in ChromaDB. FastAPI's default JSON encoding handles the datetime objects Mongo
-    returns automatically (converts to ISO 8601 strings), so no manual conversion is needed
-    here the way the old SQLAlchemy version required.
-
-    Unlike /documents this endpoint has no fallback: MongoDB *is* the data source, so an
-    outage is reported as a 503 rather than an empty list, which would otherwise read as
-    "you have no documents".
-    """
+    """Returns per-document metadata (chunk counts, upload times, whether vision analysis is
+    available) from MongoDB -- distinct from /documents, which only lists filenames present in
+    ChromaDB."""
     try:
         return {"documents": db.get_all_documents(user["user_id"])}
     except HTTPException:
@@ -1269,9 +995,7 @@ def document_stats(user: dict = Depends(get_current_user)):
         raise _dependency_error(e, "Could not fetch document stats")
 
 
-# ---------------------------------------------------------------------------
-# Portfolio (authenticated)
-# ---------------------------------------------------------------------------
+# --- Portfolio (authenticated) ---
 
 class PortfolioAddRequest(BaseModel):
     ticker: str = Field(..., min_length=1, max_length=20)
@@ -1310,9 +1034,7 @@ def remove_from_portfolio(ticker: str, user: dict = Depends(get_current_user)):
         raise _dependency_error(e, "Could not update portfolio")
 
 
-# ---------------------------------------------------------------------------
-# Chat history (authenticated)
-# ---------------------------------------------------------------------------
+# --- Chat history (authenticated) ---
 
 @app.get("/chat-history")
 def get_chat_threads(user: dict = Depends(get_current_user)):

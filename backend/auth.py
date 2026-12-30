@@ -1,22 +1,4 @@
-"""
-Authentication utilities: password hashing, JWT token management, and FastAPI dependency.
-
-This module provides the auth infrastructure for Finvisor AI's multi-user support.
-
-Password hashing uses bcrypt -- bcrypt is deliberately slow (tunable cost factor)
-which makes brute-force attacks against leaked hashes impractical, unlike a fast hash like SHA-256
-that can be tested billions of times per second on commodity hardware.
-
-JWTs are signed with HS256 (symmetric HMAC) rather than RS256 (asymmetric RSA). HS256 is the
-right choice here because both the issuer and the verifier are the same backend process -- there's
-no separate service that needs to verify tokens without the signing key. HS256 is simpler,
-produces smaller tokens, and has no key rotation ceremony to get wrong.
-
-The token is passed in the standard `Authorization: Bearer <token>` header. The frontend stores
-it in localStorage, which is acceptable for this self-hosted tool (XSS is the real threat vector
-regardless of cookie vs. localStorage, and httpOnly cookies introduce CSRF complexity that buys
-nothing for a same-origin API).
-"""
+"""Authentication utilities: password hashing, JWT token management, and FastAPI dependency."""
 import os
 import logging
 import secrets
@@ -28,9 +10,7 @@ import bcrypt
 
 logger = logging.getLogger("Auth")
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
+# --- Configuration ---
 
 # Secrets that have been published in this repository. Anyone can read them, so a token signed
 # with one proves nothing.
@@ -63,9 +43,7 @@ JWT_ALGORITHM = "HS256"
 JWT_EXPIRY_MINUTES = int(os.getenv("JWT_EXPIRY_MINUTES", "1440"))  # 24 hours default
 
 
-# ---------------------------------------------------------------------------
-# Password hashing
-# ---------------------------------------------------------------------------
+# --- Password hashing ---
 
 # bcrypt only reads the first 72 bytes, and bcrypt>=5 raises on anything longer.
 MAX_PASSWORD_BYTES = 72
@@ -93,17 +71,10 @@ def waste_time_like_a_real_check(plain_password: str) -> None:
     verify_password(plain_password, _DUMMY_HASH)
 
 
-# ---------------------------------------------------------------------------
-# JWT tokens
-# ---------------------------------------------------------------------------
+# --- JWT tokens ---
 
 def create_access_token(user_id: str, email: str) -> str:
-    """
-    Creates a signed JWT containing the user's id and email.
-
-    The `sub` (subject) claim is the user id as a string -- MongoDB ObjectIds are not
-    JSON-serializable directly, so the caller converts to str before passing in.
-    """
+    """Creates a signed JWT containing the user's id and email."""
     expire = datetime.now(timezone.utc) + timedelta(minutes=JWT_EXPIRY_MINUTES)
     payload = {
         "sub": user_id,
@@ -121,22 +92,10 @@ def decode_access_token(token: str) -> dict:
     return jwt.decode(token, JWT_SECRET_KEY, algorithms=[JWT_ALGORITHM])
 
 
-# ---------------------------------------------------------------------------
-# FastAPI dependency
-# ---------------------------------------------------------------------------
+# --- FastAPI dependency ---
 
 def get_current_user(request: Request) -> dict:
-    """
-    FastAPI dependency that extracts and validates the Bearer token from the request.
-
-    Returns a dict with at least `user_id` and `email` keys.
-    Raises 401 if the token is missing, malformed, or expired.
-
-    Usage in an endpoint:
-        @app.get("/protected")
-        def protected(user: dict = Depends(get_current_user)):
-            ...
-    """
+    """FastAPI dependency that extracts and validates the Bearer token from the request."""
     auth_header = request.headers.get("Authorization")
     if not auth_header or not auth_header.startswith("Bearer "):
         raise HTTPException(
