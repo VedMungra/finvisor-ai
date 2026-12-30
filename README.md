@@ -116,13 +116,22 @@ fact that answers it; finding the right document but the wrong passage is a miss
 | With each passage's document and section titles added | **24 of 24** | **20 of 24** |
 
 Most misses came from passages that never named their company: a paragraph under "NVIDIA >
-Guidance" doesn't say NVIDIA. The reports are short, so expect lower scores on full annual reports.
+Guidance" doesn't say NVIDIA. The reports are short; full annual reports are covered below.
 Log: `backend/evaluate_retrieval.out`.
 
-**Long PDFs.** A 300-page report has hundreds of passages that mean nearly the same thing, so search by
-meaning alone misses single facts. A word search (BM25, `backend/word_search.py`) runs beside it, and
-its two best matches always reach the model. Summaries of long reports are read in at most 12 parts by
-the cheaper model, and say so if a part couldn't be read in time. Scanned PDFs without text are refused.
+**Long PDFs.** Full annual reports are much harder than the samples: on 51 questions from
+[FinanceBench](https://github.com/patronus-ai/financebench) over 12 real 10-Ks, the first search finds
+the exact evidence page for fewer than half. Three things make up for it. A word search (BM25,
+`backend/word_search.py`) runs beside the vector search. The assistant can search again in a report's
+own terms and read whole pages, so tables arrive complete. And if an answer says something is missing
+after a single search, it is replaced by another search.
+
+On American Express's 260-page 2022 10-K, 12 of 13 questions checked by hand were answered correctly
+on 31 December 2026, up from 6 of the first 10 before these changes. The same questions were used to
+find the problems, so this shows that they are fixed, not how often other answers are right.
+
+Summaries of long reports are read in at most 12 parts, and say so if a part couldn't be read in time.
+Scanned PDFs without text are refused.
 
 ### Answers
 10 questions run through the whole agent with `gpt-4.1` on 31 December 2026: 10 passed. Six need the
