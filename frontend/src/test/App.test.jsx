@@ -9,6 +9,8 @@ const USERS = {
   b: { id: 'b', username: 'Bilal', email: 'bilal@example.com' },
 };
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status });
+const events = (...list) => new Response(list.map((e) => `data: ${JSON.stringify(e)}\n\n`).join(''));
+const answer = (reply) => events({ type: 'done', sources: [], unverified_citations: [], ...reply });
 let routes;
 
 beforeEach(() => {
@@ -22,7 +24,7 @@ beforeEach(() => {
       const user = Object.values(USERS).find((u) => u.email === JSON.parse(init.body).email);
       return json({ token: `token-${user.id}`, user });
     },
-    'POST /chat': () => json({ response: 'Revenue was $5.', sources: [], unverified_citations: [] }),
+    'POST /chat/stream': () => answer({ response: 'Revenue was $5.' }),
   };
   vi.stubGlobal('fetch', vi.fn(async (url, init = {}) => {
     const route = routes[`${init.method || 'GET'} ${new URL(url).pathname}`];
@@ -68,7 +70,7 @@ test('a server that is waking up does not sign you out', async () => {
 test('an expired session returns to the sign-in page', async () => {
   rememberSession(USERS.a);
   routes['GET /auth/me'] = () => json({ user: USERS.a });
-  routes['POST /chat'] = () => json({ detail: 'Invalid or expired token.' }, 401);
+  routes['POST /chat/stream'] = () => json({ detail: 'Invalid or expired token.' }, 401);
   open();
   await screen.findByText('Welcome back, Asha!');
   await ask('hello');
@@ -85,7 +87,7 @@ test('validation errors are readable', async () => {
 });
 
 test('answers show their sources and flag made-up ones', async () => {
-  routes['POST /chat'] = () => json({
+  routes['POST /chat/stream'] = () => answer({
     response: 'Sales were $119.6 billion.',
     sources: [{ name: 'apple.pdf', page: 3, url: null, snippet: 'Total net sales 119.6' }],
     unverified_citations: ['ghost.pdf'],
@@ -102,4 +104,55 @@ test('only your own documents can be deleted', async () => {
   await signIn(USERS.a);
   await screen.findByRole('button', { name: 'Delete mine.pdf' });
   await waitFor(() => expect(screen.queryByRole('button', { name: 'Delete sample.md' })).toBeNull());
+});
+
+/** A stream the test feeds by hand. */
+function liveStream() {
+  let push;
+  const body = new ReadableStream({ start: (c) => { push = c; } });
+  const send = (e) => push.enqueue(new TextEncoder().encode(typeof e === 'string' ? e : `data: ${JSON.stringify(e)}\n\n`));
+  return { response: () => new Response(body), send, close: () => push.close() };
+}
+
+test('the answer appears as it is written', async () => {
+  const stream = liveStream();
+  routes['POST /chat/stream'] = stream.response;
+  open();
+  await signIn(USERS.a);
+  await ask('sales?');
+  stream.send({ type: 'status', text: 'Searching your documents' });
+  await screen.findByText('Searching your documents…');
+  stream.send({ type: 'token', id: '1', text: 'Let me check' });
+  await screen.findByText('Let me check');
+  // A new id replaces the text; half an event waits for the rest; the chart tag stays hidden.
+  stream.send({ type: 'token', id: '2', text: 'Sales were ' });
+  const rest = `data: ${JSON.stringify({ type: 'token', id: '2', text: '$5. <chart>aapl_1' })}\n\n`;
+  stream.send(rest.slice(0, 20));
+  stream.send(`${rest.slice(20)}: still working\n\n`);
+  await screen.findByText('Sales were $5.');
+  expect(screen.queryByText(/Let me check|chart>/)).toBeNull();
+  stream.send({ type: 'done', response: 'Sales were $5.', sources: [], unverified_citations: [] });
+  stream.close();
+  await waitFor(() => expect(screen.queryByRole('status')).toBeNull());
+  expect(screen.getAllByText('Sales were $5.')).toHaveLength(1);
+});
+
+test.each([
+  ['an error from the agent', () => events({ type: 'error', detail: 'Out of quota.' }), 'Out of quota.'],
+  ['a connection that drops', () => events({ type: 'token', id: '1', text: 'Sal' }), /closed before the answer/],
+])('%s is explained', async (_, reply, message) => {
+  routes['POST /chat/stream'] = reply;
+  open();
+  await signIn(USERS.a);
+  await ask('sales?');
+  await screen.findByText(message);
+});
+
+test('an unreachable server is explained on the sign-in page', async () => {
+  routes['POST /auth/login'] = () => { throw new TypeError('Failed to fetch'); };
+  open();
+  await userEvent.type(await screen.findByLabelText('Email'), 'x@example.com');
+  await userEvent.type(screen.getByLabelText('Password'), 'password1');
+  await userEvent.click(screen.getByRole('button', { name: 'Sign In' }));
+  expect((await screen.findByRole('alert')).textContent).toContain('waking up');
 });

@@ -25,3 +25,33 @@ export async function readErrorDetail(response) {
   }
   return detail || `The server responded with ${response.status} ${response.statusText || 'Error'}.`;
 }
+
+/** Reads server-sent events from a response, calling onEvent with each one's JSON. Fails if the
+ *  server sends nothing at all, not even a keep-alive, for `silenceMs`. */
+export async function readEvents(response, onEvent, silenceMs) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    let timer;
+    const silence = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('The server stopped responding. Please try again.')), silenceMs);
+    });
+    let chunk;
+    try {
+      chunk = await Promise.race([reader.read(), silence]);
+    } catch (error) {
+      reader.cancel().catch(() => {});
+      throw error;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (chunk.done) return;
+    buffer += decoder.decode(chunk.value, { stream: true });
+    const events = buffer.split('\n\n');
+    buffer = events.pop();
+    for (const event of events) {
+      if (event.startsWith('data: ')) onEvent(JSON.parse(event.slice(6)));
+    }
+  }
+}

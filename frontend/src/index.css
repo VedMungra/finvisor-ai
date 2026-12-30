@@ -1273,3 +1273,8 @@ body {
   font-size: 0.75rem;
   text-align: center;
 }
+
+/* The gradient on the title makes text transparent, which turned the emoji into a plain square. */
+.logo-mark {
+  -webkit-text-fill-color: initial;
+}

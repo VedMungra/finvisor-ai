@@ -3,6 +3,16 @@ import { API_URL, readErrorDetail } from './api';
 
 const AuthContext = createContext(null);
 
+/** fetch(), with a useful message when the server can't be reached. Free hosting puts the server
+ *  to sleep, so that is the usual reason. */
+async function reach(url, init) {
+  try {
+    return await fetch(url, init);
+  } catch {
+    throw new Error('Could not reach the server. It may be waking up, so try again in a minute.');
+  }
+}
+
 const TOKEN_KEY = 'finvisor_token';
 const USER_KEY = 'finvisor_user';
 
@@ -77,7 +87,7 @@ export function AuthProvider({ children }) {
   }, []);
 
   const login = useCallback(async (email, password) => {
-    const response = await fetch(`${API_URL}/auth/login`, {
+    const response = await reach(`${API_URL}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email, password }),
@@ -93,7 +103,7 @@ export function AuthProvider({ children }) {
   }, [_setAuth]);
 
   const register = useCallback(async (username, email, password) => {
-    const response = await fetch(`${API_URL}/auth/register`, {
+    const response = await reach(`${API_URL}/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username, email, password }),

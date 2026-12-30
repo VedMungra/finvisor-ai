@@ -57,7 +57,7 @@ function AuthPage() {
 
       <div className="auth-card">
         <div className="auth-header">
-          <h1 className="auth-logo">📈 Finvisor AI</h1>
+          <h1 className="auth-logo"><span className="logo-mark">📈</span> Finvisor AI</h1>
           <p className="auth-subtitle">
             {mode === 'login'
               ? 'Sign in to your account'
