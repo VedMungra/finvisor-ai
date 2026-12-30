@@ -77,23 +77,32 @@ The app integrates a fully dynamic **React/Vite** dashboard, a local **ChromaDB 
 
 ## 📊 System Benchmarks & Performance Metrics
 
-Finvisor AI has been heavily benchmarked and tested for production-grade reliability and latency using an automated evaluation pipeline. *(These specific figures were measured on the original Groq/local-disk architecture; the RAG retrieval quality and accuracy numbers below are architecture-independent since they test the ChromaDB retriever itself, not the LLM provider.)*
+These are small smoke tests, not a production benchmark. Every figure below comes from a log saved in `backend/`, measured on the original Groq/local-disk architecture. They have not been rerun since the provider and storage changes.
 
-### 1. Vector Database Scale
-* **Dataset**: 10 comprehensive financial documents (Earnings Reports & 10-K Filings for top tech/finance firms).
-* **Chunk Density**: 50 localized semantic chunks.
+### 1. Vector Database at Test Time
+* **Dataset**: 4 earnings reports (Apple, Tesla and two sample files), split into 20 chunks. The `data/` folder has since grown to 10 documents.
 * **Vector Store**: Local ChromaDB instance with embeddings generated using the `BAAI/bge-small-en-v1.5` model.
+* **Log**: `backend/db_stats.out`
 
-### 2. Information Retrieval Accuracy
-* **Evaluation Method**: Curated test set of 15 complex question/expected-source-document pairs.
-* **Top-1 Accuracy**: **100.0%** (The semantic router and retriever isolated the correct document snippet in the #1 position for all test queries).
-* **Top-3 Accuracy**: **100.0%**
+### 2. Retrieval Smoke Test
+* **Method**: 15 question/expected-source pairs covering 3 of the 4 documents.
+* **Result**: The expected document ranked first for 15 of 15 questions.
+* **Limits**: Most questions name the company or product, so this is an easy test. It checks that the right *document* came back, not the right passage, and it includes no unanswerable questions. It says nothing about answer quality.
+* **Log**: `backend/evaluate_retrieval.out`
 
-### 3. End-to-End Pipeline Latency
-The following metrics represent the full round-trip from the moment a user submits a natural language query, through LangGraph routing, tool execution, and LLM text synthesis (measured on the original Groq-based pipeline):
-* **RAG (Vector Search) Pathway**: P95 Latency of **16.3s** (Average 6.6s)
-* **Market Data (yfinance) Pathway**: P95 Latency of **58.7s** (Due to multi-step quantitative data extraction & plotting)
-* **Web Search (Tavily) Pathway**: P95 Latency of **5.4s**
+### 3. End-to-End Latency
+Full round trip for one question: LangGraph routing, tool execution and LLM synthesis. Ten questions were sent to each pathway, and Groq's free-tier limits cut the run short.
+
+| Pathway | Completed | Average | Median | P95 |
+|---|---|---|---|---|
+| RAG (vector search) | 10 of 10 | 6.0s | 5.6s | 12.2s |
+| Market data (yfinance) | 3 of 10 | 37.9s | 28.2s | 57.7s |
+| Web search (Tavily) | 0 of 10 | not measured | not measured | not measured |
+
+With this few samples, treat the P95 values as rough. **Log**: `backend/benchmark_latency.out`
+
+### 4. What a Proper Evaluation Needs
+Passage-level labels, questions that do not name the company, unanswerable questions, and a fresh latency run on the current providers.
 
 ---
 
