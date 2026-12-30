@@ -17,6 +17,7 @@ report, live market data, a table or chart on a PDF page, or the web.
   does not know rather than mixing in unrelated pages.
 - **Keeps accounts separate:** each user has their own login, documents, watchlist and chat history.
   The sample reports are shared and read-only.
+  Files uploaded before documents had owners are hidden from everyone; upload them again to use them.
 - **Answers live:** you see each step and the text as it is written, and Cancel stops the work.
 
 It is a research tool and does not give investment advice.

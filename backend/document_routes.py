@@ -11,8 +11,7 @@ from agent import get_primary_llm
 from auth import get_current_user
 from ingest import extract_text_from_pdf, process_and_ingest, remove_document
 from mongo_storage import delete_pdf, save_pdf
-from retriever import SHARED_OWNER
-from settings import MAX_UPLOAD_MB, SUGGEST_TIMEOUT_SECONDS
+from settings import MAX_UPLOAD_MB, SHARED_OWNER, SUGGEST_TIMEOUT_SECONDS
 from web import chat_limit, dependency_error, run_with_timeout, search_index, upload_limit
 
 logger = logging.getLogger("API")

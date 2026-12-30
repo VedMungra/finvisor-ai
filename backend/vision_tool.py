@@ -116,7 +116,8 @@ def analyze_document_visually(
 
     try:
         from mongo_storage import load_pdf
-        from retriever import SHARED_OWNER, get_retriever_instance
+        from retriever import get_retriever_instance
+        from settings import SHARED_OWNER
 
         # The model chooses source_filename, so check that this user can read the document.
         user_id = (config.get("configurable") or {}).get("user_id") or SHARED_OWNER

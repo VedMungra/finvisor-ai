@@ -12,6 +12,7 @@ from langchain_chroma import Chroma
 from langchain_core.documents import Document
 
 from search_models import get_cross_encoder_model, get_embeddings_model
+from settings import SHARED_OWNER, UNKNOWN_OWNER, sample_names
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger("Retriever")
@@ -22,9 +23,6 @@ CHROMA_DB_DIR = os.path.abspath(os.path.expanduser(
     os.getenv("CHROMA_DB_DIR") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "chroma_db")
 ))
 COLLECTION_NAME = "tech_documents"
-
-# Owner of the bundled sample documents (the same value as db.SHARED_OWNER).
-SHARED_OWNER = "shared"
 
 
 class TwoStageRetriever:
@@ -42,18 +40,26 @@ class TwoStageRetriever:
     # --- Ownership ---
 
     def _adopt_unowned_chunks(self) -> None:
-        """Marks chunks stored before ownership existed as shared, so they stay readable."""
+        """Gives an owner to chunks stored before owners were recorded: the samples are shared,
+        and anything else is hidden, because nobody can tell whose upload it was. An earlier
+        version shared those too. They have no `position`, which every newer chunk does."""
         try:
             data = self.vectorstore.get(include=["metadatas"])
-            stale = [
-                (i, {**(m or {}), "user_id": SHARED_OWNER})
-                for i, m in zip(data["ids"], data["metadatas"])
-                if not (m or {}).get("user_id")
-            ]
+            samples, stale = set(sample_names()), []
+            for chunk_id, metadata in zip(data["ids"], data["metadatas"]):
+                m = metadata or {}
+                old = not m.get("user_id") or (m["user_id"] == SHARED_OWNER and "position" not in m)
+                owner = SHARED_OWNER if m.get("source") in samples else UNKNOWN_OWNER
+                if old and m.get("user_id") != owner:
+                    stale.append((chunk_id, {**m, "user_id": owner}))
             if stale:
                 ids, metadatas = zip(*stale)
                 self.vectorstore._collection.update(ids=list(ids), metadatas=list(metadatas))
-                logger.info(f"Marked {len(stale)} existing chunk(s) as shared documents.")
+                hidden = sorted({str(m.get("source")) for m in metadatas if m["user_id"] == UNKNOWN_OWNER})
+                logger.info(f"Assigned owners to {len(stale)} old chunk(s).")
+                if hidden:
+                    logger.warning(f"Hidden, because their owner is unknown: {', '.join(hidden)}. "
+                                   f"Upload them again to use them.")
         except Exception as e:
             logger.error(f"Could not assign owners to existing chunks: {e}", exc_info=True)
 

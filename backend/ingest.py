@@ -1,6 +1,7 @@
 """Turns a document into searchable chunks.
 
-Run directly to load the sample reports in data/, or to remove a shared document:
+Run directly to load the sample reports in data/, or to remove a document that has no user (a
+sample, or an upload from before owners were recorded):
 
     python ingest.py
     python ingest.py --remove old_report.pdf
@@ -13,11 +14,10 @@ from pathlib import Path
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 from pypdf import PdfReader
 
-from retriever import SHARED_OWNER, get_retriever_instance
+from retriever import get_retriever_instance
+from settings import DATA_DIR, SHARED_OWNER, UNKNOWN_OWNER
 
 logger = logging.getLogger("Ingest")
-
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
 # The embedding model reads 512 tokens. 1,200 characters of prose is about 300.
 CHUNK_CHARS = 1200
@@ -108,6 +108,7 @@ def ingest_directory(directory: Path) -> None:
 
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "--remove":
-        print(f"Removed {remove_document(sys.argv[2])} chunk(s) of '{sys.argv[2]}'.")
+        removed = sum(remove_document(sys.argv[2], owner) for owner in (SHARED_OWNER, UNKNOWN_OWNER))
+        print(f"Removed {removed} chunk(s) of '{sys.argv[2]}'.")
     else:
         ingest_directory(DATA_DIR)

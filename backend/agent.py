@@ -50,7 +50,8 @@ from prompts import (
     context_message,
     sendable_history,
 )
-from retriever import SHARED_OWNER, get_retriever_instance
+from retriever import get_retriever_instance
+from settings import SHARED_OWNER
 from vision_tool import analyze_document_visually
 
 load_dotenv()

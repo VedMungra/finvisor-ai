@@ -94,19 +94,38 @@ def test_deleting_removes_every_copy_of_only_my_documents(asha, bilal):
     assert bilal.get("/documents").json()["documents"] == ["c.md"]
 
 
-def test_documents_from_before_ownership_become_shared(asha):
+@pytest.mark.parametrize("owner", [{}, {"user_id": "shared"}])  # as first stored; as once migrated
+def test_uploads_from_before_ownership_are_hidden_but_samples_are_not(asha, llm, owner):
     store = ingest.get_retriever_instance()
-    store.vectorstore.add_texts(["old text"], metadatas=[{"source": "old.md"}])
+    store.vectorstore.add_texts(
+        ["private revenue 777", "sample revenue 333"],
+        metadatas=[{"source": "old.pdf", **owner}, {"source": "q2_earnings.md", **owner}],
+    )
     store._adopt_unowned_chunks()
-    assert asha.get("/documents").json() == {"documents": ["old.md"], "deletable": []}
+    assert asha.get("/documents").json() == {"documents": ["q2_earnings.md"], "deletable": []}
+    asha.ask("revenue?")
+    assert llm.saw("333") and not llm.saw("777")
+    asha.ask("revenue?", thread="b", source_filename="old.pdf")
+    assert not llm.saw("777")
+    assert asha.delete("/documents/old.pdf").status_code == 404
+    asha.upload("old.pdf.md", "# Mine\n\nrevenue 888")
+    assert asha.get("/documents").json()["deletable"] == ["old.pdf.md"]
+
+
+def test_adopting_old_chunks_leaves_newer_shared_documents_alone(asha):
+    ingest.process_and_ingest("# S\n\ntext", {"source": "added-by-the-operator.md"})
+    ingest.get_retriever_instance()._adopt_unowned_chunks()
+    assert asha.get("/documents").json()["documents"] == ["added-by-the-operator.md"]
 
 
 def test_old_metadata_index_is_replaced(client):
     documents = db._get_db()[db.DOCUMENTS_COLLECTION]
     documents.create_index("filename", unique=True)
-    documents.insert_one({"filename": "old.md"})
+    documents.insert_many([{"filename": "old.md"}, {"filename": "q2_earnings.md"},
+                           {"filename": "migrated.md", "user_id": "shared"}])
     db.init_db()
-    assert documents.find_one({"filename": "old.md"})["user_id"] == db.SHARED_OWNER
+    owners = {d["filename"]: d["user_id"] for d in documents.find()}
+    assert owners == {"old.md": "unknown", "migrated.md": "unknown", "q2_earnings.md": "shared"}
     assert "filename_1" not in documents.index_information()
 
 

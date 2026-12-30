@@ -6,6 +6,8 @@ import logging
 from bson import ObjectId
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
+from settings import SHARED_OWNER, UNKNOWN_OWNER, sample_names
+
 logger = logging.getLogger("DB")
 
 DOCUMENTS_COLLECTION = "documents"
@@ -13,9 +15,6 @@ FEEDBACK_COLLECTION = "feedback"
 USERS_COLLECTION = "users"
 PORTFOLIOS_COLLECTION = "portfolios"
 CHAT_HISTORY_COLLECTION = "chat_history"
-
-# Owner of the bundled sample documents. Everyone can read them; nobody can delete them.
-SHARED_OWNER = "shared"
 
 
 def _get_db():
@@ -35,9 +34,12 @@ def init_db():
         db[DOCUMENTS_COLLECTION].drop_index("filename_1")
     except OperationFailure:
         pass
+    # Only uploads are recorded here, so a shared row that isn't a sample is an old upload.
+    unowned = {"user_id": {"$in": [None, SHARED_OWNER]}}
     db[DOCUMENTS_COLLECTION].update_many(
-        {"user_id": {"$exists": False}}, {"$set": {"user_id": SHARED_OWNER}}
+        {**unowned, "filename": {"$nin": sample_names()}}, {"$set": {"user_id": UNKNOWN_OWNER}}
     )
+    db[DOCUMENTS_COLLECTION].update_many({"user_id": None}, {"$set": {"user_id": SHARED_OWNER}})
 
     try:
         db[DOCUMENTS_COLLECTION].create_index([("user_id", 1), ("filename", 1)], unique=True)
