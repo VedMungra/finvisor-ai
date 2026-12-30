@@ -17,6 +17,7 @@ report, live market data, a table or chart on a PDF page, or the web.
   does not know rather than mixing in unrelated pages.
 - **Keeps accounts separate:** each user has their own login, documents, watchlist and chat history.
   The sample reports are shared and read-only.
+- **Answers live:** you see each step and the text as it is written, and Cancel stops the work.
 
 It is a research tool and does not give investment advice.
 
@@ -69,6 +70,9 @@ Open the app at http://localhost:5173 and the API docs at http://localhost:8000/
 To use Gemini, Claude, Groq or a local Ollama model instead, change `GRADER_PROVIDERS`,
 `SYNTHESIS_PROVIDERS` and `VISION_PROVIDERS` in `backend/.env` and add that provider's key.
 
+On Windows with Python, Node.js and MongoDB installed, `run-windows.bat` does everything below and
+uses port 8002 for the backend.
+
 <details>
 <summary>Run without Docker</summary>
 
@@ -99,20 +103,28 @@ provider is failing. See also [Troubleshooting](docs/details.md#troubleshooting)
 
 ## Measurements
 
-These are small smoke tests, not a production benchmark. Every figure below comes from a log saved in `backend/`, measured on the original Groq/local-disk architecture. They have not been rerun since the provider and storage changes.
+These are small tests, not a production benchmark.
 
-### Test data
-* **Dataset**: 4 earnings reports (Apple, Tesla and two sample files), split into 20 chunks. The `data/` folder has since grown to 10 documents.
-* **Vector Store**: Local ChromaDB instance with embeddings generated using the `BAAI/bge-small-en-v1.5` model.
-* **Log**: `backend/db_stats.out`
+### Search
+24 questions over the 10 sample reports. A question passes only if the retrieved text contains the
+fact that answers it; finding the right document but the wrong passage is a miss.
 
-### Retrieval
-* **Method**: 15 question/expected-source pairs covering 3 of the 4 documents.
-* **Result**: The expected document ranked first for 15 of 15 questions.
-* **Limits**: Most questions name the company or product, so this is an easy test. It checks that the right *document* came back, not the right passage, and it includes no unanswerable questions. It says nothing about answer quality. The script has since been replaced by a stricter one (see [Tests](#tests)), which has not been run yet.
-* **Log**: `backend/evaluate_retrieval.out`
+| | Right passage in top 3 | Right passage first |
+|---|---|---|
+| Plain passages | 19 of 24 | 14 of 24 |
+| With each passage's document and section titles added | **24 of 24** | **20 of 24** |
+
+Most misses came from passages that never named their company: a paragraph under "NVIDIA >
+Guidance" doesn't say NVIDIA. The reports are short, so expect lower scores on full annual reports.
+Log: `backend/evaluate_retrieval.out`.
+
+### Memory
+Running the two search models with ONNX Runtime at 8 bits instead of PyTorch finds the same
+passages. The whole server peaks at about 455 MB while indexing a 1,200-passage report and
+answering questions, which fits a 512 MB host.
 
 ### Latency
+Measured on an early version that used Groq models since retired, and not repeated since.
 Full round trip for one question: LangGraph routing, tool execution and LLM synthesis. Ten questions were sent to each pathway, and Groq's free-tier limits cut the run short.
 
 | Pathway | Completed | Average | Median | P95 |
@@ -139,12 +151,11 @@ The sample reports in `data/` use illustrative figures, not the companies' repor
 
 ## Built with
 
-FastAPI, LangGraph, LangChain, ChromaDB, sentence-transformers, MongoDB, Redis, yfinance, Tavily,
+FastAPI, LangGraph, LangChain, ChromaDB, ONNX Runtime, MongoDB, Redis, yfinance, Tavily,
 PyMuPDF, React, Vite and Docker.
 
 ## Next steps
 
-- Run the two evaluations above on the current version and publish the results.
-- Stream answers as they are written.
-- Replace PyTorch with ONNX models so the backend fits in a small server.
+- Publish results for `evaluate_answers.py` and add full-length annual reports to both evaluations.
+- Measure latency again.
 - A summary view of user feedback by document.

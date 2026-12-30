@@ -62,9 +62,10 @@ Raw text is first split at a **semantic level** using `MarkdownHeaderTextSplitte
 
 ### Stage 2 — Fine-Grained Chunking (Child Split)
 The structural blocks from Stage 1 are often too large for the embedding model's strict **512-token context window**. A second pass using `RecursiveCharacterTextSplitter` with a **1200-character limit and 120-character overlap** further subdivides them. The hierarchical separator order (`\n\n` → `\n` → `.` → ` `) ensures sentence boundaries are always preferred over mid-word breaks. Each final chunk inherits the section header metadata from Stage 1.
+- **Titles in every passage:** each chunk starts with the headings it sits under (`NVIDIA Q1 2026 Earnings Report > Guidance`), so a passage that never names its company can still be found by a question that does.
 
 ### Stage 3 — Embedding & Storage
-Each chunk is converted into a vector (a 384-dimensional numerical representation of its meaning) using **`BAAI/bge-small-en-v1.5`** — a compact but highly accurate bi-encoder from Beijing Academy of AI, specifically designed and fine-tuned for retrieval tasks. The vectors, text, and metadata are written into a persistent **ChromaDB** collection.
+Each chunk is converted into a vector (a 384-dimensional numerical representation of its meaning) using **`bge-small-en-v1.5`** (8-bit ONNX, see `search_models.py`) — a compact but highly accurate bi-encoder from Beijing Academy of AI, specifically designed and fine-tuned for retrieval tasks. The vectors, text, and metadata are written into a persistent **ChromaDB** collection.
 - **Re-ingestion is idempotent:** uploading the same file twice replaces your earlier version once the new one is stored, so the vector store never drifts out of sync with the MongoDB metadata layer.
 - **One singleton, no SQLite locks:** ingestion reuses the same live `retriever.py` instance the API uses for queries, preventing the double-connection SQLite locking bug that would otherwise occur.
 
@@ -72,7 +73,7 @@ Each chunk is converted into a vector (a 384-dimensional numerical representatio
 When a question arrives, retrieval runs in two stages:
 
 1. **Stage 1 — Bi-Encoder (fast, approximate):** The question is embedded with the same `bge-small-en-v1.5` model and ChromaDB returns the top candidates via cosine similarity. This is fast because it's a single matrix multiplication over pre-computed vectors.
-2. **Stage 2 — Cross-Encoder Reranker (slow, precise):** The top candidates are re-scored by **`cross-encoder/ms-marco-MiniLM-L-6-v2`**, a model that jointly encodes the question *and each passage together* to produce a much more accurate relevance score. The results are re-sorted by this score. Cross-encoders are far more accurate than bi-encoders but too slow to run over the whole corpus — this two-stage design gets the precision of a cross-encoder with the speed of a vector search.
+2. **Stage 2 — Cross-Encoder Reranker (slow, precise):** The top candidates are re-scored by **`ms-marco-MiniLM-L-6-v2`**, a model that jointly encodes the question *and each passage together* to produce a much more accurate relevance score. The results are re-sorted by this score. Cross-encoders are far more accurate than bi-encoders but too slow to run over the whole corpus — this two-stage design gets the precision of a cross-encoder with the speed of a vector search.
 
 ### Stage 5 — Grounded Answer Synthesis
 The top re-ranked passages are handed to the LLM synthesis model with a strict prompt that instructs it to answer **only** from that context. No passage, no answer — the model is told to say it doesn't know rather than hallucinate. This is what makes answers factual and citation-worthy instead of confidently wrong.
@@ -91,5 +92,5 @@ This project has evolved from its original single-provider, local-disk design in
 - **Retry-with-backoff on the database connection**: since MongoDB Atlas is reached over the public internet, a transient DNS or TLS hiccup on a restrictive network could previously crash the entire app at startup. The connection layer now retries a few times with a short delay before giving up.
 - **Never substitute web search for a scoped document**: if a user explicitly selects a document to ask about, the agent no longer falls back to a generic web search when the local-relevance grader is uncertain -- it answers from the document's own retrieved content (or honestly says it doesn't know), rather than risking an answer built from unrelated internet articles.
 - **Everything chart/PDF-related lives in memory until it's in MongoDB**: no intermediate local file is ever written, which avoids both an ephemeral-filesystem data-loss risk in production and spurious dev-server reloads locally.
-- **Thread safety**: All API endpoints run on background threadpools to avoid blocking the main event loop during long LangGraph/LLM inferences, and Matplotlib chart generation uses the object-oriented API (`fig, ax = plt.subplots`) to eliminate global state clashing.
+- **Thread safety**: All API endpoints run on background threadpools to avoid blocking the main event loop during long LangGraph/LLM inferences, and Matplotlib chart generation uses the object-oriented API (`Figure()`, not `pyplot`) to eliminate global state clashing.
 - **API Rate Limit Protection**: `yfinance` is cached via Redis. If multiple users ask for the same stock's fundamentals within a short window, the data is served from Redis in milliseconds.
