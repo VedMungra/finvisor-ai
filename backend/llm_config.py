@@ -344,11 +344,16 @@ def _classify_error(e: Exception) -> str:
     return "error"
 
 
-_TRANSIENT_KINDS = ("provider overloaded", "timeout")
+# A dropped connection to a hosted provider is worth one more try. Ollama is local, so there a
+# failed connection means it isn't running.
+_TRANSIENT_KINDS = ("provider overloaded", "timeout", "connection / provider unreachable")
 
 
-def _is_transient(e: Exception) -> bool:
-    return _classify_error(e) in _TRANSIENT_KINDS
+def _is_transient(e: Exception, provider: str) -> bool:
+    kind = _classify_error(e)
+    if provider == "ollama" and kind.startswith("connection"):
+        return False
+    return kind in _TRANSIENT_KINDS
 
 
 def _failure_hint(provider: str, kind: str) -> str:
@@ -686,7 +691,7 @@ def _run_chain(role: str, attempt, vision: bool = False):
                 elif kind == "auth / API key":
                     _evict_client(provider, vision)
 
-                if tries < attempts_left and _is_transient(e):
+                if tries < attempts_left and _is_transient(e, provider):
                     logger.warning(
                         f"[{role}] provider '{provider}' failed ({kind}): {e} -- last provider "
                         f"in the chain, retrying once in {_TRANSIENT_RETRY_SLEEP}s."

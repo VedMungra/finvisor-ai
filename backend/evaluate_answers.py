@@ -12,6 +12,7 @@ Needs the sample documents and API keys, and makes a few model calls per questio
 """
 import re
 import sys
+import time
 import uuid
 
 CASES = [
@@ -52,22 +53,41 @@ def grade(kind: str, answer: str, document: str, expected: list) -> list:
     return problems
 
 
-def main() -> int:
+def ask(question: str, document: str, attempts: int = 4, wait: float = 10):
+    """Returns the answer, or None if no AI provider could be reached. That says something about
+    the connection, not about the answers, so it isn't graded."""
     from langchain_core.messages import HumanMessage
-    from agent import app
+    from agent import UNAVAILABLE, app
 
-    failed = 0
-    for kind, question, document, expected in CASES:
+    for attempt in range(attempts):
+        if attempt:
+            time.sleep(wait)
         state = app.invoke(
             {"messages": [HumanMessage(content=question)], "source_filename": document},
             config={"configurable": {"thread_id": str(uuid.uuid4())}},
         )
         answer = state["messages"][-1].text
+        if answer != UNAVAILABLE:
+            return answer
+    return None
+
+
+def main() -> int:
+    passed = failed = unreachable = 0
+    for kind, question, document, expected in CASES:
+        answer = ask(question, document)
+        if answer is None:
+            unreachable += 1
+            print(f"----  {kind:7} {question}  no AI provider could be reached", flush=True)
+            continue
         problems = grade(kind, answer, document, expected)
         failed += bool(problems)
-        print(f"{'FAIL' if problems else 'pass'}  {kind:7} {question}  {'; '.join(problems)}")
-    print(f"\n{len(CASES) - failed}/{len(CASES)} passed")
-    return 1 if failed else 0
+        passed += not problems
+        print(f"{'FAIL' if problems else 'pass'}  {kind:7} {question}  {'; '.join(problems)}", flush=True)
+        if problems:
+            print(f"        answer: {' '.join(answer.split())[:400]}", flush=True)
+    print(f"\n{passed} passed, {failed} failed, {unreachable} not run")
+    return 1 if failed or unreachable else 0
 
 
 if __name__ == "__main__":

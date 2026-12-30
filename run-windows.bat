@@ -25,7 +25,7 @@ if not exist backend\.env (
 fc /b backend\requirements.txt venv\installed-requirements.txt >nul 2>&1
 if errorlevel 1 (
   echo Installing Python packages...
-  "%PY%" -m pip install -q -r backend\requirements.txt || goto failed
+  "%PY%" -m pip install -q --timeout 60 --retries 10 -r backend\requirements.txt || goto failed
   copy /y backend\requirements.txt venv\installed-requirements.txt >nul
 )
 echo Checking the search models...
@@ -37,7 +37,7 @@ fc /b frontend\package-lock.json venv\installed-package-lock.json >nul 2>&1
 if errorlevel 1 (
   echo Installing website packages...
   pushd frontend
-  call npm ci --no-audit --no-fund || goto failed
+  call npm ci --no-audit --no-fund --fetch-retries 5 --fetch-timeout 120000 || goto failed
   popd
   copy /y frontend\package-lock.json venv\installed-package-lock.json >nul
 )
@@ -84,8 +84,8 @@ exit /b 0
 cd backend
 echo Running the evaluations. This takes a few minutes and uses your API keys.
 "%PY%" ingest.py > nul || goto failed
-"%PY%" evaluate_retrieval.py > "%~dp0evaluation-results.txt" 2>nul
-"%PY%" evaluate_answers.py >> "%~dp0evaluation-results.txt" 2>nul
+"%PY%" evaluate_retrieval.py > "%~dp0evaluation-results.txt" 2> "%~dp0finvisor-evaluation.log"
+"%PY%" evaluate_answers.py >> "%~dp0evaluation-results.txt" 2>> "%~dp0finvisor-evaluation.log"
 type "%~dp0evaluation-results.txt"
 pause
 exit /b 0

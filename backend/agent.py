@@ -518,6 +518,12 @@ def tools_node(state: AgentState, config: RunnableConfig):
 
 # --- Answering ---
 
+UNAVAILABLE = (
+    "I couldn't reach any AI provider for this question. The usual causes are a dropped internet "
+    "connection, a rate limit or an expired API key. Please try again in a moment."
+)
+
+
 def generate_node(state: AgentState):
     """Generates the final answer using the retrieved context."""
     logger.info("Synthesizing answer...")
@@ -534,11 +540,7 @@ def generate_node(state: AgentState):
         response = get_llm_for_role("synthesis").bind_tools(tools).invoke(messages)
     except Exception as e:
         logger.error(f"Synthesis failed on every configured provider: {e}", exc_info=True)
-        return {"messages": [AIMessage(content=(
-            "I'm unable to generate an answer right now -- every configured language-model "
-            "provider rejected the request (this is usually a rate limit or an expired API "
-            "key). Please try again in a moment."
-        ))]}
+        return {"messages": [AIMessage(content=UNAVAILABLE)]}
 
     return {"messages": [response]}
 

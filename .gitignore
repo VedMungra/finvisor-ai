@@ -39,6 +39,7 @@ backend/uploaded_docs/
 
 # Local logs and AI tool files
 *.log
+evaluation-results.txt
 .claude/
 .codex/
 .impeccable/
