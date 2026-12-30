@@ -35,3 +35,9 @@ backend/uploaded_docs/
 .vscode/
 *.swp
 *.swo
+
+# Local logs and AI tool files
+*.log
+.claude/
+.codex/
+.impeccable/

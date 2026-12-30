@@ -7,14 +7,18 @@ report, live market data, a table or chart on a PDF page, or the web.
 
 ## What it does
 
-- **Answers questions about uploaded reports** (PDF or Markdown) and names its sources.
+- **Answers questions about uploaded reports** (PDF, Markdown or text). Each answer lists the passages
+  it cites, with page numbers for PDFs, and flags any source it was never given.
 - **Reads tables and charts** by sending the page image to a vision model, because text extraction
   often scrambles them.
 - **Uses live market data** for prices, fundamentals, stock comparisons, charts and a discounted
-  cash flow estimate.
+  cash flow range, each in its own currency.
 - **Searches the web** for recent news, but never when you have selected a document. It says it
   does not know rather than mixing in unrelated pages.
-- **Keeps accounts separate:** each user has their own login, watchlist and chat history.
+- **Keeps accounts separate:** each user has their own login, documents, watchlist and chat history.
+  The sample reports are shared and read-only.
+
+It is a research tool and does not give investment advice.
 
 | Summary of an uploaded report | Six-month stock chart |
 | --- | --- |
@@ -105,7 +109,7 @@ These are small smoke tests, not a production benchmark. Every figure below come
 ### Retrieval
 * **Method**: 15 question/expected-source pairs covering 3 of the 4 documents.
 * **Result**: The expected document ranked first for 15 of 15 questions.
-* **Limits**: Most questions name the company or product, so this is an easy test. It checks that the right *document* came back, not the right passage, and it includes no unanswerable questions. It says nothing about answer quality.
+* **Limits**: Most questions name the company or product, so this is an easy test. It checks that the right *document* came back, not the right passage, and it includes no unanswerable questions. It says nothing about answer quality. The script has since been replaced by a stricter one (see [Tests](#tests)), which has not been run yet.
 * **Log**: `backend/evaluate_retrieval.out`
 
 ### Latency
@@ -114,6 +118,25 @@ Full round trip for one question: LangGraph routing, tool execution and LLM synt
 | Pathway | Completed | Average | Median | P95 |
 |
 
+## Tests
+
+```bash
+cd backend && pip install -r requirements.lock.txt -r requirements-dev.txt && python -m pytest tests
+cd frontend && npm ci && npm test
+```
+
+The backend tests run the real API, agent and vector store with fake models and an in-memory
+database, so they need no keys.
+
+Two evaluations use the real models and the sample reports:
+
+```bash
+python evaluate_retrieval.py   # 24 questions: is the passage with the answer retrieved?
+python evaluate_answers.py     # 10 questions: right numbers, admits gaps, gives no advice (needs API keys)
+```
+
+The sample reports in `data/` use illustrative figures, not the companies' reported results.
+
 ## Built with
 
 FastAPI, LangGraph, LangChain, ChromaDB, sentence-transformers, MongoDB, Redis, yfinance, Tavily,
@@ -121,6 +144,7 @@ PyMuPDF, React, Vite and Docker.
 
 ## Next steps
 
-- Automated tests and CI. There are none yet.
+- Run the two evaluations above on the current version and publish the results.
+- Stream answers as they are written.
+- Replace PyTorch with ONNX models so the backend fits in a small server.
 - A summary view of user feedback by document.
-- The evaluation described above.

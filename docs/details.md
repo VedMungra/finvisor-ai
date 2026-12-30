@@ -25,18 +25,21 @@ See `backend/.env.example` for the full annotated list. The essentials:
 | `MONGODB_URI` | Yes | `mongodb://localhost:27017` for local dev, or an Atlas `mongodb+srv://...` connection string |
 | `MONGODB_DB_NAME` | Optional | Defaults to `finvisor` |
 | `REDIS_URL` | Optional | `redis://localhost:6379` for local dev caching |
-| `JWT_SECRET_KEY` | Optional | Secret for signing JWT auth tokens. Default: `finvisor-dev-secret-change-in-production`. **Must** be changed for production |
+| `JWT_SECRET_KEY` | Yes, when deployed | Private key for signing logins. If it is blank, a random key is used and everyone has to sign in again after a restart |
 | `JWT_EXPIRY_MINUTES` | Optional | JWT token lifetime. Default: `1440` (24 hours) |
 | `CORS_ORIGINS` | Optional | Comma-separated browser origins allowed to call the API. Default: `http://localhost:5173,http://127.0.0.1:5173`. Set this when deploying, or the browser blocks the deployed frontend |
 | `CHROMA_DB_DIR` | Optional | Vector-store location. Defaults to `backend/chroma_db`, resolved relative to the source file rather than the working directory |
 | `MAX_UPLOAD_MB` | Optional | Upload size cap. Default `25` |
 | `CHAT_TIMEOUT_SECONDS` | Optional | Per-request ceiling on `/chat`. Default `180`; expiry returns 504 |
+| `LLM_TIMEOUT_SECONDS` | Optional | How long to wait for one model provider before trying the next. Default `45` |
+| `CHAT_PER_MINUTE` / `UPLOADS_PER_HOUR` | Optional | Limits per user. Defaults `15` / `30` |
+| `AGENT_MAX_HISTORY_TURNS` | Optional | Earlier turns sent to the model with each question. Default `6` |
 | `LOG_LEVEL` | Optional | Default `INFO` |
 
 
 ## Troubleshooting
 
-**Start here: `curl http://localhost:8000/health`.** It reports MongoDB, ChromaDB and — per role — which model provider is active and why any others were skipped, without loading a model or calling a hosted API. Most "it's broken" cases are a provider silently dropping out of a chain rather than a crash.
+**Start here: `curl http://localhost:8000/health`.** It reports MongoDB, ChromaDB and whether every model role has a working provider, without loading a model or calling a hosted API. `/health/providers` says which provider each role uses and why any others were skipped; it needs a login.
 
 | Symptom | Cause |
 |---|---|
@@ -44,7 +47,7 @@ See `backend/.env.example` for the full annotated list. The essentials:
 | `ImportError` on startup mentioning a LangChain module | A dependency resolved to an incompatible major version. Install the known-good set: `pip install -r requirements.lock.txt` |
 | `npm run dev` fails with "Cannot find native binding" or `Permission denied` | `node_modules` was copied between operating systems. Delete it and run `npm install` on this machine |
 | Requests take ~40s and logs show `RESOURCE_EXHAUSTED` / `429` | Free-tier quota exhausted; the chain is falling through to a slower provider. This is working as designed — add another provider or wait for the quota window |
-| Answers stop citing sources, or a provider "isn't being used" | Check the `providers` block in `/health` |
+| Answers stop citing sources, or a provider "isn't being used" | Open `/health/providers` with a signed-in user's token |
 | Uploads fail but chat works | MongoDB is unreachable. Ingestion still succeeds (chunks are searchable) but the PDF archive and metadata row are skipped, and the response says so |
 
 
@@ -62,7 +65,7 @@ The structural blocks from Stage 1 are often too large for the embedding model's
 
 ### Stage 3 — Embedding & Storage
 Each chunk is converted into a vector (a 384-dimensional numerical representation of its meaning) using **`BAAI/bge-small-en-v1.5`** — a compact but highly accurate bi-encoder from Beijing Academy of AI, specifically designed and fine-tuned for retrieval tasks. The vectors, text, and metadata are written into a persistent **ChromaDB** collection.
-- **Re-ingestion is idempotent:** uploading the same file twice deletes its previous chunks first, so the vector store never drifts out of sync with the MongoDB metadata layer.
+- **Re-ingestion is idempotent:** uploading the same file twice replaces your earlier version once the new one is stored, so the vector store never drifts out of sync with the MongoDB metadata layer.
 - **One singleton, no SQLite locks:** ingestion reuses the same live `retriever.py` instance the API uses for queries, preventing the double-connection SQLite locking bug that would otherwise occur.
 
 ### Stage 4 — Two-Stage Retrieval (Semantic Search + Reranking)
