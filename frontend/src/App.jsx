@@ -20,22 +20,20 @@ import { v4 as uuidv4 } from 'uuid';
 import { useAuth } from './AuthContext';
 import AuthPage from './AuthPage';
 import PortfolioPanel from './PortfolioPanel';
+import { API_URL, readErrorDetail } from './api';
 import './index.css';
-
-// VITE_API_URL is optional (fall back to the local dev backend) and may legitimately be
-// written with a trailing slash, which would otherwise produce `http://host//chat`.
-const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
 
 // The market-data pathway (yfinance + matplotlib) has a measured P95 of ~59s, so /chat needs
 // a far more generous ceiling than the rest of the API. Every request still gets *some*
 // deadline so a dead backend can never leave the UI spinning forever.
-const CHAT_TIMEOUT_MS = 180_000;
+// Slightly longer than the server's own 180s limit, so its explanation arrives first.
+const CHAT_TIMEOUT_MS = 190_000;
 const INGEST_TIMEOUT_MS = 120_000;
 const CLEAR_TIMEOUT_MS = 60_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
-const ALLOWED_EXTENSIONS = ['.md', '.pdf'];
+const ALLOWED_EXTENSIONS = ['.md', '.pdf', '.txt'];
 
 // Stable identity so `chats[key] || EMPTY_MESSAGES` doesn't hand every render a brand new
 // array (which used to re-fire the auto-scroll effect on every single render).
@@ -45,32 +43,10 @@ const GLOBAL_KEY = 'global';
 
 const contextLabel = (key) => (key === GLOBAL_KEY ? 'Global Agent' : key);
 
-/** Pulls a human-readable message out of a failed response. FastAPI reports errors as
- *  `{"detail": ...}`, where detail is a string for HTTPException and an array of objects for
- *  422 validation errors. Falls back to the status line so the user never sees a blank bubble. */
-async function readErrorDetail(response) {
-  let detail = '';
-  try {
-    const body = await response.json();
-    if (typeof body?.detail === 'string') {
-      detail = body.detail;
-    } else if (Array.isArray(body?.detail)) {
-      detail = body.detail.map((d) => d?.msg || JSON.stringify(d)).join('; ');
-    } else if (typeof body?.message === 'string') {
-      detail = body.message;
-    } else if (body?.detail) {
-      detail = JSON.stringify(body.detail);
-    }
-  } catch {
-    // Body wasn't JSON (nginx HTML error page, empty 502, ...) — fall through to the status.
-  }
-  return detail || `The server responded with ${response.status} ${response.statusText || 'Error'}.`;
-}
-
 /** Single entry point for every backend call: absolute URL, hard timeout, caller-supplied
  *  cancellation, `response.ok` checking and JSON-shape validation. Throws an Error whose
  *  message is safe to show directly to the user. */
-function createApiFetch(tokenRef) {
+function createApiFetch(tokenRef, onSignedOut) {
   return async function apiFetch(path, { timeoutMs = DEFAULT_TIMEOUT_MS, signal, ...init } = {}) {
     const controller = new AbortController();
     let timedOut = false;
@@ -97,7 +73,9 @@ function createApiFetch(tokenRef) {
       const response = await fetch(`${API_URL}${path}`, { ...init, headers, signal: controller.signal });
 
       if (!response.ok) {
-        throw new Error(await readErrorDetail(response));
+        const message = await readErrorDetail(response);
+        if (response.status === 401) onSignedOut();
+        throw new Error(message);
       }
 
       try {
@@ -182,16 +160,61 @@ function ChartImage({ data }) {
   );
 }
 
+/** Shows which passages an answer relied on, and flags any it cites but was never given. */
+function SourceList({ sources, unverified }) {
+  if (!sources?.length && !unverified?.length) return null;
+  return (
+    <div className="source-list">
+      {sources?.map((s) => {
+        const label = s.page ? `${s.name}, p. ${s.page}` : s.name;
+        return /^https?:\/\//.test(s.url || '') ? (
+          <a key={label} className="source-chip" href={s.url} title={s.snippet} target="_blank" rel="noopener noreferrer">
+            {new URL(s.url).hostname}
+          </a>
+        ) : (
+          <details key={`${label}-${s.snippet}`} className="source-chip">
+            <summary>{label}</summary>
+            <p>{s.snippet}…</p>
+          </details>
+        );
+      })}
+      {unverified?.length > 0 && (
+        <p className="source-warning" role="note">
+          This answer cites {unverified.join(', ')}, which was not among the passages it was given. Check it
+          against the document.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** Signing out has to discard everything on screen, or the next person to sign in on this
+ *  browser sees the last person's conversation. Keying on the user id does exactly that. */
 function App() {
-  const { user, token, isAuthenticated, loading: authLoading, logout } = useAuth();
+  const { user, isAuthenticated, loading } = useAuth();
+
+  if (loading) {
+    return (
+      <div className="auth-loading">
+        <span className="loader" style={{ width: '40px', height: '40px', borderWidth: '3px' }} />
+        <p>Loading Finvisor AI…</p>
+      </div>
+    );
+  }
+  return isAuthenticated ? <Workspace key={user.id} /> : <AuthPage />;
+}
+
+function Workspace() {
+  const { user, token, isAuthenticated, logout } = useAuth();
 
   // Keep a ref to the token so apiFetch always reads the latest value without re-creating
   const tokenRef = useRef(token);
   useEffect(() => { tokenRef.current = token; }, [token]);
 
-  const apiFetch = useMemo(() => createApiFetch(tokenRef), []);
+  const apiFetch = useMemo(() => createApiFetch(tokenRef, logout), [logout]);
 
   const [documents, setDocuments] = useState([]);
+  const [deletable, setDeletable] = useState([]); // the rest are shared samples
   const [documentsError, setDocumentsError] = useState(null);
   const [activeDocument, setActiveDocument] = useState(null); // null = Global Agent
   const [threads, setThreads] = useState(() => ({ [GLOBAL_KEY]: uuidv4() }));
@@ -324,6 +347,7 @@ function App() {
         a.localeCompare(b)
       );
       setDocuments(clean);
+      setDeletable(Array.isArray(data?.deletable) ? data.deletable : []);
       setDocumentsError(null);
     } catch (error) {
       if (error?.name === 'AbortError' || !isMountedRef.current) return;
@@ -426,6 +450,8 @@ function App() {
           key,
           makeMessage('agent', answer, {
             chart_base64: typeof data?.chart_base64 === 'string' ? data.chart_base64 : null,
+            sources: data?.sources,
+            unverified_citations: data?.unverified_citations,
             question: userPrompt,
             threadId,
             sourceFilename,
@@ -495,7 +521,7 @@ function App() {
       const extension = dot === -1 ? '' : file.name.slice(dot).toLowerCase();
 
       if (!ALLOWED_EXTENSIONS.includes(extension)) {
-        showStatus(`Unsupported file type "${extension || file.name}". Upload a .md or .pdf report.`, 'error');
+        showStatus(`Unsupported file type "${extension || file.name}". Upload a .pdf, .md or .txt report.`, 'error');
         return;
       }
       if (file.size === 0) {
@@ -538,32 +564,30 @@ function App() {
 
   const handleClearDatabase = useCallback(async () => {
     if (isClearing) return;
-    if (!window.confirm('Are you sure you want to clear all uploaded documents? This cannot be undone.')) return;
+    if (!window.confirm('Are you sure you want to delete all the documents you uploaded? This cannot be undone.')) return;
 
     setIsClearing(true);
-    showStatus('Clearing database…', 'info', 0);
+    showStatus('Deleting your documents…', 'info', 0);
 
     try {
       const data = await apiFetch('/documents', { method: 'DELETE', timeoutMs: CLEAR_TIMEOUT_MS });
       if (!isMountedRef.current) return;
 
-      setDocuments([]);
+      fetchDocuments(); // the shared samples are still there
       setActiveDocument(null);
       setDocumentsError(null);
       // Drop the per-document threads and transcripts: those documents no longer exist, so
       // the checkpointer memory behind those thread ids now refers to deleted context.
       writeThreads((prev) => ({ [GLOBAL_KEY]: prev[GLOBAL_KEY] || uuidv4() }));
       setChats((prev) => ({ [GLOBAL_KEY]: prev[GLOBAL_KEY] || [] }));
-      showStatus(data?.message || 'Database cleared successfully!', 'success');
+      showStatus(data?.message || 'Your documents were deleted.', 'success');
     } catch (error) {
       if (!isMountedRef.current) return;
-      showStatus(error?.message || 'Could not clear the database.', 'error');
+      showStatus(error?.message || 'Could not delete your documents.', 'error');
     } finally {
       if (isMountedRef.current) setIsClearing(false);
     }
-  }, [isClearing, showStatus, writeThreads, apiFetch]);
-
-
+  }, [isClearing, showStatus, writeThreads, apiFetch, fetchDocuments]);
 
   const handleKeyDown = useCallback(
     (e) => {
@@ -678,21 +702,6 @@ function App() {
     [handleSend, currentMessages, showStatus]
   );
 
-  // Show loading spinner while checking stored token
-  if (authLoading) {
-    return (
-      <div className="auth-loading">
-        <span className="loader" style={{ width: '40px', height: '40px', borderWidth: '3px' }} />
-        <p>Loading Finvisor AI…</p>
-      </div>
-    );
-  }
-
-  // Show auth page if not logged in
-  if (!isAuthenticated) {
-    return <AuthPage />;
-  }
-
   const inputPlaceholder = !isPending
     ? 'Type your message here...'
     : pendingKey === docKey
@@ -729,7 +738,7 @@ function App() {
           <input
             type="file"
             className="file-input"
-            accept=".md,.pdf"
+            accept=".md,.pdf,.txt"
             onChange={handleFileUpload}
             disabled={isUploading}
           />
@@ -739,7 +748,7 @@ function App() {
               {isUploading ? 'Uploading…' : 'Upload Document'}
             </div>
             <div style={{ fontSize: '0.75rem', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              Max 25 MB (.pdf, .md)
+              Max 25 MB (.pdf, .md, .txt)
             </div>
           </div>
         </label>
@@ -796,15 +805,17 @@ function App() {
             >
               <Database size={16} style={{ marginRight: '8px', flexShrink: 0 }} />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>{doc}</span>
-              <button
-                type="button"
-                className="doc-delete-btn"
-                onClick={(e) => handleDeleteDocument(e, doc)}
-                title="Delete this document"
-                aria-label="Delete document"
-              >
-                <Trash2 size={14} />
-              </button>
+              {deletable.includes(doc) && (
+                <button
+                  type="button"
+                  className="doc-delete-btn"
+                  onClick={(e) => handleDeleteDocument(e, doc)}
+                  title="Delete this document"
+                  aria-label={`Delete ${doc}`}
+                >
+                  <Trash2 size={14} />
+                </button>
+              )}
             </div>
           ))}
 
@@ -820,9 +831,9 @@ function App() {
         </div>
 
         <div style={{ marginTop: 'auto', paddingTop: '24px' }}>
-          <button type="button" className="danger-btn" onClick={handleClearDatabase} disabled={isClearing}>
+          <button type="button" className="danger-btn" onClick={handleClearDatabase} disabled={isClearing || deletable.length === 0}>
             <Trash2 size={16} />
-            {isClearing ? 'Clearing…' : 'Clear Database'}
+            {isClearing ? 'Deleting…' : 'Delete My Documents'}
           </button>
         </div>
       </div>
@@ -883,6 +894,7 @@ function App() {
                       {msg.content}
                     </ReactMarkdown>
                     <ChartImage data={msg.chart_base64} />
+                    <SourceList sources={msg.sources} unverified={msg.unverified_citations} />
                     {!msg.isError && msg.threadId && (
                       <div className="feedback-row">
                         <button
@@ -988,6 +1000,9 @@ function App() {
             {isPending ? <CircleStop size={20} /> : <Send size={20} />}
           </button>
         </div>
+        <p className="disclaimer">
+          Finvisor is a research tool and can be wrong. It does not give investment advice.
+        </p>
       </div>
     </div>
   );

@@ -1,6 +1,5 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
-
-const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
+import { API_URL, readErrorDetail } from './api';
 
 const AuthContext = createContext(null);
 
@@ -39,14 +38,19 @@ export function AuthProvider({ children }) {
         const response = await fetch(`${API_URL}/auth/me`, {
           headers: { Authorization: `Bearer ${storedToken}` },
         });
-        if (!response.ok) throw new Error('Invalid token');
+        // Only the server saying "no" ends the session. A server that is asleep, restarting or
+        // unreachable used to sign everyone out.
+        if (!response.ok) {
+          const rejected = response.status === 401 || response.status === 404;
+          throw Object.assign(new Error('Could not check the session'), { rejected });
+        }
         const data = await response.json();
         if (cancelled || !isMountedRef.current) return;
         setUser(data.user);
         setToken(storedToken);
         localStorage.setItem(USER_KEY, JSON.stringify(data.user));
-      } catch {
-        if (cancelled || !isMountedRef.current) return;
+      } catch (error) {
+        if (cancelled || !isMountedRef.current || !error?.rejected) return;
         // Token expired or invalid — clear auth state
         localStorage.removeItem(TOKEN_KEY);
         localStorage.removeItem(USER_KEY);
@@ -80,8 +84,7 @@ export function AuthProvider({ children }) {
     });
 
     if (!response.ok) {
-      const body = await response.json().catch(() => ({}));
-      throw new Error(body.detail || `Login failed (${response.status})`);
+      throw new Error(await readErrorDetail(response));
     }
 
     const data = await response.json();
@@ -97,8 +100,7 @@ export function AuthProvider({ children }) {
     });
 
     if (!response.ok) {
-      const body = await response.json().catch(() => ({}));
-      throw new Error(body.detail || `Registration failed (${response.status})`);
+      throw new Error(await readErrorDetail(response));
     }
 
     const data = await response.json();

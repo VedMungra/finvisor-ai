@@ -1231,3 +1231,45 @@ body {
   padding: 8px 0;
 }
 
+
+/* Sources under an answer */
+.source-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.source-chip {
+  max-width: 100%;
+  padding: 4px 10px;
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  border-radius: 12px;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.source-chip summary {
+  cursor: pointer;
+}
+
+.source-chip p {
+  margin: 8px 0 4px;
+}
+
+.source-warning {
+  width: 100%;
+  margin: 0;
+  color: #fbbf24;
+  font-size: 0.85rem;
+}
+
+.disclaimer {
+  margin: 0;
+  padding: 0 24px 12px;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  text-align: center;
+}

@@ -1,7 +1,6 @@
 import { useState, useCallback } from 'react';
 import { Plus, X, TrendingUp } from 'lucide-react';
-
-const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
+import { API_URL, readErrorDetail } from './api';
 
 function PortfolioPanel({ token, tickers, onTickersChange, onTickerClick }) {
   const [inputValue, setInputValue] = useState('');
@@ -31,8 +30,7 @@ function PortfolioPanel({ token, tickers, onTickersChange, onTickerClick }) {
       });
 
       if (!response.ok) {
-        const body = await response.json().catch(() => ({}));
-        throw new Error(body.detail || 'Failed to add ticker.');
+        throw new Error(await readErrorDetail(response));
       }
 
       const data = await response.json();
@@ -54,8 +52,7 @@ function PortfolioPanel({ token, tickers, onTickersChange, onTickerClick }) {
         });
 
         if (!response.ok) {
-          const body = await response.json().catch(() => ({}));
-          throw new Error(body.detail || 'Failed to remove ticker.');
+          throw new Error(await readErrorDetail(response));
         }
 
         const data = await response.json();
