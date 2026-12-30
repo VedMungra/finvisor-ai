@@ -15,18 +15,12 @@ services:
     plan: free
     region: ohio
 
-    # Three things happen at build time, all of them deliberately moved off the request path:
-    #   1. install dependencies
-    #   2. pre-download BOTH retrieval models -- the bi-encoder AND the cross-encoder reranker.
-    #      The previous version of this file only warmed the bi-encoder, so the first query
-    #      after every deploy still paid a cold download for the reranker while the user
-    #      waited, and free instances have little enough memory/CPU that this was slow.
-    #   3. build the vector index from ./data
+    # Download the search models and index the sample reports now, so that the first visitor
+    # doesn't wait for either.
     buildCommand: >-
       cd backend &&
-      pip install -r requirements.txt &&
-      python -c "from langchain_huggingface import HuggingFaceEmbeddings; HuggingFaceEmbeddings(model_name='BAAI/bge-small-en-v1.5', model_kwargs={'device':'cpu'})" &&
-      python -c "from langchain_community.cross_encoders import HuggingFaceCrossEncoder; HuggingFaceCrossEncoder(model_name='cross-encoder/ms-marco-MiniLM-L-6-v2')" &&
+      pip install -r requirements.lock.txt &&
+      python search_models.py &&
       python ingest.py
 
     startCommand: "cd backend && gunicorn api:app -w 1 -k uvicorn.workers.UvicornWorker --bind 0.0.0.0:$PORT --timeout 120"
@@ -40,12 +34,12 @@ services:
       - key: PYTHON_VERSION
         value: 3.11.9
 
-      # --- Memory tuning for the free tier (512MB limit) ---
-      # Prevents glibc from allocating too many memory arenas for threads, which artificially
-      # inflates the process's memory footprint and triggers OOM kills during PyTorch imports.
+      # --- Memory (the free plan has 512 MB; the server uses about 450) ---
       - key: MALLOC_ARENA_MAX
         value: "2"
       - key: OMP_NUM_THREADS
+        value: "1"
+      - key: SEARCH_MODEL_THREADS
         value: "1"
 
       # --- Persistence (required) ---

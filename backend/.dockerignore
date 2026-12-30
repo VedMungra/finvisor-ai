@@ -7,3 +7,4 @@ uploaded_docs/
 *.out
 finvisor.db
 tests/
+.models/

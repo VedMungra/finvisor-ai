@@ -24,6 +24,7 @@ pip-delete-this-directory.txt
 htmlcov/
 backend/*.png
 backend/chroma_db/
+backend/.models/
 backend/uploaded_docs/
 
 # Local DB or large data files

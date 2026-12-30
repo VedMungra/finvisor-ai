@@ -113,6 +113,13 @@ def test_a_failed_reupload_keeps_the_old_version(asha, llm):
     assert llm.saw("new figure 200") and not llm.saw("old figure 100")
 
 
+def test_chunks_carry_the_headings_they_sit_under():
+    chunks = ingest.split_document("# NVIDIA\n\nIntro\n\n## Guidance\n\nWe expect $30 billion.", "n.md")
+    assert chunks[-1].page_content.startswith("NVIDIA > Guidance\n")
+    page = ingest.split_document("### Page 4\n\nNet sales rose.", "apple_10k.pdf")[0]
+    assert page.page_content.startswith("apple 10k > Page 4\n")
+
+
 def test_removing_a_shared_document_from_the_command_line():
     ingest.process_and_ingest("# S\n\ntext", {"source": "s.md"})
     assert ingest.remove_document("s.md") == 1

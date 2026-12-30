@@ -35,6 +35,7 @@ import mongo_client  # noqa: E402
 mongo_client._db = mongomock.MongoClient().finvisor
 
 import retriever  # noqa: E402
+import search_models  # noqa: E402
 
 _words = lambda text: re.findall(r"[a-z0-9]+", text.lower())  # noqa: E731
 
@@ -60,8 +61,7 @@ class FakeCrossEncoder:
         return [len(set(_words(a)) & set(_words(b))) for a, b in pairs]
 
 
-retriever.get_embeddings_model = lambda: FakeEmbeddings()
-retriever.get_cross_encoder_model = lambda: FakeCrossEncoder()
+search_models._models.update(embedding=FakeEmbeddings(), reranking=FakeCrossEncoder())
 
 import agent  # noqa: E402
 import api  # noqa: E402

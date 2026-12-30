@@ -1176,7 +1176,7 @@ def ingest_document(file: UploadFile = File(...), user: dict = Depends(get_curre
     source_meta = {"source": filename}
 
     try:
-        _, chunk_count = process_and_ingest(text_content, source_meta, user["user_id"])
+        chunk_count = process_and_ingest(text_content, source_meta, user["user_id"])
     except HTTPException:
         raise
     except Exception as e:
