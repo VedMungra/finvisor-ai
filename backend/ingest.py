@@ -8,6 +8,7 @@ sample, or an upload from before owners were recorded):
 """
 import io
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -31,7 +32,8 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
     boundaries and answers can cite the page. Returns "" for a scanned PDF."""
     pages = []
     for number, page in enumerate(PdfReader(io.BytesIO(file_bytes)).pages, 1):
-        text = (page.extract_text() or "").strip()
+        # A "#" that starts a line, such as a table's number column, is not a heading.
+        text = re.sub(r"(?m)^\s*#+(?=\s|$)", "", page.extract_text() or "").strip()
         if text:
             pages.append(f"### Page {number}\n\n{text}")
     return "\n\n".join(pages)

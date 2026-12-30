@@ -32,7 +32,7 @@ from langgraph.checkpoint.memory import MemorySaver
 from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
-from langgraph.prebuilt import ToolNode
+from langgraph.prebuilt import InjectedState, ToolNode
 from pydantic import BaseModel, Field
 
 from llm_config import get_llm, get_llm_for_role
@@ -511,7 +511,33 @@ def summarize_document(source_filename: str, config: RunnableConfig) -> str:
         return f"Error summarizing document: {e}"
 
 
-tools = [calculator, plot_stock_chart, get_stock_fundamentals, compare_stocks, get_news_sentiment,
+PAGES_PER_SEARCH = 3
+MAX_SEARCH_CHARS = 14000  # About 4,000 tokens; the fallback provider rejects much larger requests.
+
+
+@tool(response_format="content_and_artifact")
+def search_documents(query: str, state: Annotated[dict, InjectedState], config: RunnableConfig):
+    """
+    Searches the user's documents again and returns whole pages, so tables arrive complete.
+    Use it when the passages you were given don't answer the question, or answer only part of it.
+    Write the query in the words a company report would use, not the user's words: for "how much do
+    they owe", search "consolidated balance sheets total liabilities". Search once per fact.
+    """
+    user_id = (config.get("configurable") or {}).get("user_id") or SHARED_OWNER
+    pages = get_retriever_instance().pages(
+        query, state.get("source_filename"), user_id, limit=PAGES_PER_SEARCH
+    )
+    if not pages:
+        return "Nothing was found. Try different words.", []
+    sources = [_source_of(page) for page in pages]
+    text = "\n\n".join(
+        f"Source: {_source_label(source)}\n{page.page_content[:MAX_SEARCH_CHARS // len(pages)]}"
+        for source, page in zip(sources, pages)
+    )
+    return text, sources
+
+
+tools = [search_documents, calculator, plot_stock_chart, get_stock_fundamentals, compare_stocks, get_news_sentiment,
          calculate_intrinsic_value, analyze_document_visually, summarize_document]
 
 
@@ -532,6 +558,14 @@ def tools_node(state: AgentState, config: RunnableConfig):
     result = _tool_node.invoke(state, config)
     update = dict(result) if isinstance(result, dict) else {"messages": result}
     update["tool_loops"] = state.get("tool_loops", 0) + 1
+    # Pages found by a tool can be cited too.
+    found = [
+        source for message in update.get("messages", [])
+        if getattr(message, "name", "") == "search_documents"
+        for source in message.artifact or []
+    ]
+    if found:
+        update["sources"] = (state.get("sources") or []) + found
     return update
 
 
@@ -564,8 +598,8 @@ def generate_node(state: AgentState):
     return {"messages": [response]}
 
 
-def _collect_tool_findings(messages: Sequence[BaseMessage], limit_chars: int = 12000) -> str:
-    """Flattens every ToolMessage in the history into plain text for a final synthesis pass."""
+def _collect_tool_findings(messages: Sequence[BaseMessage], limit_chars: int = 24000) -> str:
+    """Flattens the ToolMessages into plain text for a final synthesis pass, keeping the latest."""
     findings = []
     for message in messages or []:
         if isinstance(message, ToolMessage):
@@ -574,7 +608,7 @@ def _collect_tool_findings(messages: Sequence[BaseMessage], limit_chars: int = 1
                 name = getattr(message, "name", None) or "tool"
                 findings.append(f"[{name}]\n{text}")
     joined = "\n\n".join(findings)
-    return joined[:limit_chars]
+    return joined[-limit_chars:]
 
 
 def _answer_from_findings(messages: Sequence[BaseMessage], question: str, context: str, reason: str) -> str:
@@ -713,6 +747,7 @@ _NEXT_STEP = {
     "tools": "Writing the answer",
 }
 _TOOL_STEPS = {
+    "search_documents": "Searching the document again",
     "calculator": "Calculating",
     "plot_stock_chart": "Drawing the chart",
     "get_stock_fundamentals": "Getting market data",

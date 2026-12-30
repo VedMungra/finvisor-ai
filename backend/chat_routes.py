@@ -176,9 +176,9 @@ def _check_citations(answer: str, sources: List[dict]) -> tuple:
     cited, unverified = [], []
     for label in dict.fromkeys(c.strip() for c in _CITATION_RE.findall(answer)):
         matches = [s for s in sources if s["name"] in label]
-        page = re.search(r"\bp\.?\s*(\d+)", label)
-        if page:
-            matches = [s for s in matches if s.get("page") == int(page.group(1))]
+        pages = {int(n) for n in re.findall(r"\bp\.?\s*(\d+)", label)}
+        if pages:
+            matches = [s for s in matches if s.get("page") in pages]
         if matches:
             cited += [s for s in matches if s not in cited]
         elif _LOOKS_LIKE_FILE_RE.search(label):
@@ -226,6 +226,8 @@ class _Turn:
             logger.warning(f"The agent wrote no text for thread '{self.request.thread_id}'.")
             text = _chart_fallback_text(chart_id) if chart_id else NO_ANSWER_FALLBACK
 
+        # Some models write citations in these brackets, which would lose their link to the source.
+        text = re.sub(r"【\s*(Source:[^】]*?)\s*】", r"[\1]", text, flags=re.I)
         sources, unverified = _check_citations(text, state.get("sources") or [])
         if unverified:
             logger.warning(f"The answer cites sources that were not retrieved: {unverified}")

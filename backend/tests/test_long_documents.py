@@ -4,7 +4,8 @@ import time
 import agent
 import ingest
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from prompts import sendable_history
 from word_search import word_scores
 
 FILLER = "Management reviewed liquidity, pricing and segment results and expects no material change."
@@ -36,7 +37,7 @@ def test_the_best_word_match_survives_a_reranker_that_dislikes_it(report, monkey
         "score": staticmethod(lambda pairs: [-1 if "Osaka" in text else 1 for _, text in pairs])
     }))
     found = search("Why was the Osaka plant impaired?", report)
-    assert any("$412 million" in text for text in found) and len(found) <= 5
+    assert any("$412 million" in text for text in found) and len(found) <= store.keep + 2
 
 
 def test_word_search_stays_inside_the_users_own_documents(asha, bilal, llm):
@@ -92,3 +93,60 @@ def test_a_slow_summary_says_what_it_leaves_out(report, llm, monkeypatch):
     assert summarise(report, llm, monkeypatch, note, limit=0.5) == "SUMMARY"
     assert time.time() - started < 1.9
     assert "of 12 sections of this document could not be processed" in str(llm.last[0].content)
+
+
+def searching_for(query, answer):
+    """A model that searches once, then answers."""
+    def reply(messages):
+        if isinstance(messages[-1], ToolMessage):
+            return AIMessage(content=answer)
+        call = {"name": "search_documents", "args": {"query": query}, "id": "1"}
+        return AIMessage(content="", tool_calls=[call])
+    return reply
+
+
+BALANCE = "\n\n".join([
+    "### Page 97\n\nNotes about long-term debt of 42 and leases.",
+    "### Page 98\n\nConsolidated balance sheets\n\n" + "Loans and other assets are listed here. " * 40
+    + "\n\nCustomer deposits 110239\n\nTotal liabilities 203643",
+])
+
+
+def test_the_model_can_search_again_and_gets_the_whole_page(asha, llm):
+    asha.upload("bank.md", BALANCE)
+    llm.reply = searching_for("consolidated balance sheets", "Deposits. 【Source: bank.md, p. 98】")
+    answer = asha.ask("What do they owe most of?", source_filename="bank.md").json()
+    result = next(m for m in llm.last if isinstance(m, ToolMessage))
+    assert "Customer deposits 110239" in result.content and "Total liabilities 203643" in result.content
+    assert "[Source: bank.md, p. 98]" in answer["response"]
+    assert {s["page"] for s in answer["sources"]} == {98} and not answer["unverified_citations"]
+
+
+def test_searching_again_stays_in_the_chosen_document_and_account(asha, bilal, llm):
+    asha.upload("a.md", "### Page 1\n\nsecret revenue 111")
+    asha.upload("other.md", "### Page 1\n\nsecret revenue 333")
+    bilal.upload("a.md", "### Page 1\n\nsecret revenue 222")
+    llm.reply = searching_for("secret revenue", "ok")
+    bilal.ask("revenue?", source_filename="a.md")
+    assert llm.saw("222") and not llm.saw("111") and not llm.saw("333")
+
+
+def test_pages_from_an_earlier_question_are_not_sent_again():
+    call = AIMessage(content="", tool_calls=[{"name": "search_documents", "args": {}, "id": "1"}])
+    pages = ToolMessage(content="x" * 9000, name="search_documents", tool_call_id="1")
+    earlier = [HumanMessage(content="a"), call, pages, AIMessage(content="b"), HumanMessage(content="c")]
+    assert sum(len(str(m.content)) for m in sendable_history(earlier)) < 100
+    assert pages in sendable_history(earlier[:3])
+
+
+def test_a_citation_can_name_several_pages():
+    from chat_routes import _check_citations
+    sources = [{"name": "r.pdf", "page": n} for n in (27, 29, 31)]
+    assert [s["page"] for s in _check_citations("[Source: r.pdf, p. 27, p. 29]", sources)[0]] == [27, 29]
+
+
+def test_a_hash_in_a_pdf_table_does_not_hide_the_page_number(monkeypatch):
+    page = type("P", (), {"extract_text": lambda self: "Exhibit\n# Description\n#\nSales were 5"})
+    monkeypatch.setattr(ingest, "PdfReader", lambda data: type("R", (), {"pages": [page(), page()]}))
+    chunks = ingest.split_document(ingest.extract_text_from_pdf(b""), "r.pdf")
+    assert [c.metadata["heading"] for c in chunks] == ["r > Page 1", "r > Page 2"]

@@ -28,7 +28,7 @@ KEEP_WORD_MATCHES = 2
 
 
 class TwoStageRetriever:
-    def __init__(self, shortlist: int = 10, keep: int = 3):
+    def __init__(self, shortlist: int = 10, keep: int = 6):
         self.shortlist = shortlist
         self.keep = keep
         self.vectorstore = Chroma(
@@ -90,6 +90,28 @@ class TwoStageRetriever:
         return [text for text, _ in rows]
 
     # --- Search ---
+
+    def pages(
+        self, query: str, source_filename: Optional[str], user_id: str, limit: int
+    ) -> list[Document]:
+        """The whole pages (or sections) around the best matches, best first."""
+        pages, seen = [], set()
+        for match in self.invoke(query, source_filename, user_id):
+            m = match.metadata
+            section = {key: m[key] for key in ("user_id", "source", "heading") if key in m}
+            if tuple(section.values()) in seen or len(pages) == limit:
+                continue
+            seen.add(tuple(section.values()))
+            data = self.vectorstore.get(
+                where={"$and": [{key: value} for key, value in section.items()]},
+                include=["documents", "metadatas"],
+            )
+            parts = sorted(
+                zip(data["documents"], data["metadatas"]), key=lambda part: part[1].get("position", 0)
+            )
+            text = "\n".join(part.removeprefix(m.get("heading", "")).strip() for part, _ in parts)
+            pages.append(Document(page_content=text, metadata=m))
+        return pages
 
     def _word_matches(self, query: str, where: dict) -> list[Document]:
         """The passages sharing the most telling words with the query. Reads every passage the
