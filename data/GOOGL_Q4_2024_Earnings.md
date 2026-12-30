@@ -1,5 +1,7 @@
 # Alphabet Q4 2024 Earnings Report
 
+> Sample document for testing Finvisor. Figures are illustrative and may differ from the company's reported results.
+
 ## Overview
 Alphabet Inc. (GOOGL) reported Q4 2024 financial results, demonstrating robust performance in its core Search business and accelerating growth in Google Cloud. Total revenue was $85.3 billion, an increase of 13% compared to the same quarter last year. 
 

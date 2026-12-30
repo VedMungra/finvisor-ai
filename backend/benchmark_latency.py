@@ -18,7 +18,7 @@ def run_query(query: str, source_filename: str = None) -> float:
     config = {"configurable": {"thread_id": thread_id}}
     
     start_time = time.perf_counter()
-    final_state = agent_app.invoke(initial_state, config=config)
+    agent_app.invoke(initial_state, config=config)
     end_time = time.perf_counter()
     
     return end_time - start_time

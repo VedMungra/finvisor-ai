@@ -1,5 +1,7 @@
 # NVIDIA Q1 2026 Earnings Report
 
+> Sample document for testing Finvisor. Figures are illustrative and may differ from the company's reported results.
+
 ## Phenomenal Growth Continues
 NVIDIA (NVDA) reported record-breaking revenue for Q1 2026, driven by an insatiable global demand for generative AI training and inference. Total revenue came in at $28.0 billion, a staggering 250% increase year-over-year. Net income was $16.8 billion.
 

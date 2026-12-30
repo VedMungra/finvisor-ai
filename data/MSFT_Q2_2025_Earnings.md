@@ -1,5 +1,7 @@
 # Microsoft Q2 2025 Earnings Report
 
+> Sample document for testing Finvisor. Figures are illustrative and may differ from the company's reported results.
+
 ## Executive Summary
 Microsoft (MSFT) announced Q2 2025 earnings showing strong momentum in its cloud and AI segments. Total revenue for the quarter was $68.2 billion, representing a 14% year-over-year increase. Net income reached $24.5 billion, up 22%. 
 

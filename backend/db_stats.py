@@ -3,8 +3,7 @@ import glob
 from dotenv import load_dotenv
 load_dotenv()
 
-from retriever import get_retriever
-from langchain_groq import ChatGroq
+from retriever import get_retriever_instance
 
 def main():
     print("--- Database & Chunk Statistics ---")
@@ -18,9 +17,7 @@ def main():
     for md_file in md_files:
         print(f" - {os.path.basename(md_file)}")
 
-    # Initialize a dummy LLM to get the retriever
-    dummy_llm = ChatGroq(model="llama-3.3-70b-versatile", temperature=0)
-    retriever = get_retriever(dummy_llm)
+    retriever = get_retriever_instance()
     
     # Query ChromaDB directly
     data = retriever.vectorstore.get()

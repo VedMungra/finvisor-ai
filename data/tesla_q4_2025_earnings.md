@@ -1,5 +1,7 @@
 # Tesla, Inc. Q4 and Full Year 2025 Financial Results
 
+> Sample document for testing Finvisor. Figures are illustrative and may differ from the company's reported results.
+
 ## Executive Summary
 AUSTIN, Texas, January 28, 2026 – Tesla, Inc. today announced its financial results for the fourth quarter and full year ended December 31, 2025. Q4 was a record-breaking quarter for both production and deliveries, driven by the continued scaling of the Cybertruck and the introduction of the refreshed Model Y. Total revenue for the quarter grew 14% year-over-year to $28.52 billion.
 

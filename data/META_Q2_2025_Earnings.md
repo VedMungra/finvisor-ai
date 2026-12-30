@@ -1,5 +1,7 @@
 # Meta Platforms Q2 2025 Financial Results
 
+> Sample document for testing Finvisor. Figures are illustrative and may differ from the company's reported results.
+
 ## Performance Overview
 Meta Platforms, Inc. (META) reported an excellent second quarter for 2025. Total revenue was $41.8 billion, up 18% year-over-year. The company's focus on efficiency and AI-driven ad targeting resulted in a net income of $15.2 billion, yielding an operating margin of 41%.
 

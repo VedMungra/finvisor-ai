@@ -1,5 +1,7 @@
 # Amazon Q3 2024 Earnings Summary
 
+> Sample document for testing Finvisor. Figures are illustrative and may differ from the company's reported results.
+
 ## Financial Highlights
 Amazon.com, Inc. (AMZN) announced financial results for its third quarter ended September 30, 2024. Net sales increased 12% to $155.8 billion, compared with $138.9 billion in the third quarter of 2023. Operating income increased significantly to $13.5 billion, up from $8.6 billion a year ago.
 

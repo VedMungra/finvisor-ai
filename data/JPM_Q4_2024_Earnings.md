@@ -1,5 +1,7 @@
 # JPMorgan Chase Q4 2024 Earnings
 
+> Sample document for testing Finvisor. Figures are illustrative and may differ from the company's reported results.
+
 ## Financial Results
 JPMorgan Chase & Co. (JPM) reported strong fourth-quarter 2024 results, demonstrating resilience in a shifting macroeconomic environment. Net revenue was $41.5 billion, and net income was $10.3 billion, or $3.45 per share. Full-year net income reached a record $52.1 billion.
 
