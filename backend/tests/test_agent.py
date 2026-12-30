@@ -5,6 +5,8 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 
 import agent
 import ingest
+import market_tools
+import prompts
 from conftest import FakeEmbeddings
 
 
@@ -46,15 +48,15 @@ def test_the_chat_survives_running_out_of_tool_calls(asha, llm):
 def test_history_left_by_an_interrupted_run_is_repaired():
     history = [HumanMessage("a"), tool_call(1), HumanMessage("b"), tool_call(2),
                ToolMessage("2", tool_call_id="call2"), AIMessage("done")]
-    kept = agent._sendable_history(history)
+    kept = prompts.sendable_history(history)
     assert not unanswered(kept) and len(kept) == 5
 
 
 def test_old_turns_are_not_resent_forever(asha, llm):
-    for n in range(agent.MAX_HISTORY_TURNS + 3):
+    for n in range(prompts.MAX_HISTORY_TURNS + 3):
         asha.ask(f"question {n} end")
     assert not llm.saw("question 0 end") and llm.saw(f"question {n} end")
-    assert sum(isinstance(m, HumanMessage) for m in llm.last) <= agent.MAX_HISTORY_TURNS + 1
+    assert sum(isinstance(m, HumanMessage) for m in llm.last) <= prompts.MAX_HISTORY_TURNS + 1
 
 
 def test_a_reloaded_page_still_has_its_conversation(asha, llm):
@@ -67,7 +69,7 @@ def test_a_reloaded_page_still_has_its_conversation(asha, llm):
 
 
 def test_only_recent_conversations_stay_in_memory():
-    app = agent._ResilientAgentApp(agent.graph, max_threads=2)
+    app = agent.AgentApp(agent.graph, max_threads=2)
     for name in "abc":
         config = {"configurable": {"thread_id": name}}
         app._remember(config)
@@ -88,14 +90,15 @@ def test_follow_up_questions_are_resolved_before_searching(asha, llm):
 
 
 def test_answers_return_the_passages_they_cite(asha, llm, monkeypatch):
-    import api
-    monkeypatch.setattr(api, "extract_text_from_pdf",
+    import document_routes
+    monkeypatch.setattr(document_routes, "extract_text_from_pdf",
                         lambda b: "### Page 1\n\nintro\n\n### Page 2\n\nnet sales were 119")
     asha.upload("apple.pdf", b"%PDF", "application/pdf")
     llm.reply = lambda m: AIMessage(
         content="Sales were 119 [Source: apple.pdf, p. 2]. Also [Source: ghost.pdf].")
     reply = asha.ask("net sales?").json()
     assert [(s["name"], s["page"]) for s in reply["sources"]] == [("apple.pdf", 2)]
+    assert reply["sources"][0]["snippet"] == "net sales were 119"
     assert reply["unverified_citations"] == ["ghost.pdf"]
     saved = asha.get("/chat-history/global").json()["messages"][-1]["extra"]
     assert saved["sources"] == reply["sources"]
@@ -131,18 +134,18 @@ def test_removing_a_shared_document_from_the_command_line():
     ("10 % 3", 1), ("(9.40 - 7.02) / 9.40 * 100", 25.3191),
 ])
 def test_calculator_reads_numbers_the_way_people_write_them(written, value):
-    assert float(agent.calculator.invoke({"expression": written})) == pytest.approx(value, rel=1e-4)
+    assert float(market_tools.calculator.invoke({"expression": written})) == pytest.approx(value, rel=1e-4)
 
 
 def test_calculator_refuses_text():
-    assert agent.calculator.invoke({"expression": "__import__('os')"}).startswith("Error")
+    assert market_tools.calculator.invoke({"expression": "__import__('os')"}).startswith("Error")
 
 
 @pytest.mark.parametrize("currency, shown", [
     ("INR", "₹1,400.00"), ("USD", "$1,400.00"), ("TWD", "TWD 1,400.00"), (None, ": 1,400.00")])
 def test_prices_keep_their_own_currency(currency, shown):
     closes = pd.Series([1400.0, 1500.0], index=pd.to_datetime(["2026-01-01", "2026-06-01"]))
-    assert shown in agent._summarize_price_series("X", "6mo", closes, currency)
+    assert shown in market_tools._summarize_price_series("X", "6mo", closes, currency)
 
 
 class TestDCF:
@@ -150,9 +153,9 @@ class TestDCF:
             "currency": "USD", "financialCurrency": "USD"}
 
     def run(self, monkeypatch, fx=None, **info):
-        monkeypatch.setattr(agent, "_safe_ticker_info", lambda t: {**self.INFO, **info})
-        monkeypatch.setattr(agent, "_fx_rate", lambda a, b: fx)
-        return agent.calculate_intrinsic_value.invoke({"ticker": "X"})
+        monkeypatch.setattr(market_tools, "_safe_ticker_info", lambda t: {**self.INFO, **info})
+        monkeypatch.setattr(market_tools, "_fx_rate", lambda a, b: fx)
+        return market_tools.calculate_intrinsic_value.invoke({"ticker": "X"})
 
     def test_value(self, monkeypatch):
         # Growth equals the discount rate, so each of 5 years is worth 10 per share today, and

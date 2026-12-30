@@ -67,6 +67,8 @@ import agent  # noqa: E402
 import api  # noqa: E402
 import auth_routes  # noqa: E402
 import db  # noqa: E402
+import document_routes  # noqa: E402
+import web  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 
@@ -123,7 +125,7 @@ class _Structured:
 def llm(monkeypatch):
     fake = FakeLLM()
     monkeypatch.setattr(agent, "get_llm_for_role", fake.for_role)
-    monkeypatch.setattr(api, "get_primary_llm", lambda: fake.for_role("synthesis"))
+    monkeypatch.setattr(document_routes, "get_primary_llm", lambda: fake.for_role("synthesis"))
     return fake
 
 
@@ -139,7 +141,7 @@ def clean():
         if ids := store.get()["ids"]:
             store.delete(ids=ids)
     agent.memory.storage.clear()
-    for limiter in (api._chat_limit, api._ingest_limit, auth_routes._failed_logins):
+    for limiter in (web.chat_limit, web.upload_limit, auth_routes._failed_logins):
         limiter._hits.clear()
 
 

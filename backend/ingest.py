@@ -53,7 +53,8 @@ def split_document(text: str, source: str) -> list:
         path = [chunk.metadata[name] for _, name in HEADINGS if chunk.metadata.get(name)]
         if "Company" not in chunk.metadata:
             path.insert(0, Path(source).stem.replace("_", " "))
-        chunk.page_content = f"{' > '.join(path)}\n{chunk.page_content}"
+        chunk.metadata["heading"] = " > ".join(path)
+        chunk.page_content = f"{chunk.metadata['heading']}\n{chunk.page_content}"
     return chunks
 
 

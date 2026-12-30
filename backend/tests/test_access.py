@@ -11,7 +11,8 @@ import ingest
 
 @pytest.mark.parametrize("method, path", [
     ("GET", "/documents"), ("DELETE", "/documents"), ("DELETE", "/documents/a.md"),
-    ("GET", "/documents/stats"), ("POST", "/chat"), ("POST", "/ingest"), ("POST", "/feedback"),
+    ("GET", "/documents/stats"), ("POST", "/chat"), ("POST", "/chat/stream"),
+    ("POST", "/ingest"), ("POST", "/feedback"),
     ("GET", "/suggest_questions?filename=a.md"), ("GET", "/portfolio"), ("GET", "/chat-history"),
     ("GET", "/health/providers"),
 ])
@@ -143,8 +144,8 @@ def test_password_guessing_is_slowed_down(client, asha):
 
 
 def test_one_account_cannot_spend_without_limit(asha, monkeypatch):
-    import api
-    monkeypatch.setattr(api._chat_limit, "limit", 2)
+    import web
+    monkeypatch.setattr(web.chat_limit, "limit", 2)
     assert [asha.ask("hi").status_code for _ in range(3)] == [200, 200, 429]
 
 

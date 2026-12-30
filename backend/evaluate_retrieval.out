@@ -1,38 +1,5 @@
---- Retrieval Accuracy Evaluation ---
-Evaluating 15 questions against ChromaDB...
-
-[1/15] PASS | Q: 'What was Apple's total net sales in Q1 2...'
-    Expected: Apple_Q1_2024_Earnings.md | Retrieved Top-3: ['Apple_Q1_2024_Earnings.md', 'Apple_Q1_2024_Earnings.md', 'tesla_q4_2025_earnings.md']
-[2/15] PASS | Q: 'How much did iPad revenue decline for Ap...'
-    Expected: Apple_Q1_2024_Earnings.md | Retrieved Top-3: ['Apple_Q1_2024_Earnings.md', 'Apple_Q1_2024_Earnings.md', 'Apple_Q1_2024_Earnings.md']
-[3/15] PASS | Q: 'What did Tim Cook say about the installe...'
-    Expected: Apple_Q1_2024_Earnings.md | Retrieved Top-3: ['Apple_Q1_2024_Earnings.md', 'tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md']
-[4/15] PASS | Q: 'What was the regional performance in Gre...'
-    Expected: Apple_Q1_2024_Earnings.md | Retrieved Top-3: ['Apple_Q1_2024_Earnings.md', 'Apple_Q1_2024_Earnings.md', 'Apple_Q1_2024_Earnings.md']
-[5/15] PASS | Q: 'What cash dividend did Apple declare?...'
-    Expected: Apple_Q1_2024_Earnings.md | Retrieved Top-3: ['Apple_Q1_2024_Earnings.md', 'Apple_Q1_2024_Earnings.md', 'Apple_Q1_2024_Earnings.md']
-[6/15] PASS | Q: 'What was Tesla's total revenue for Q4 20...'
-    Expected: tesla_q4_2025_earnings.md | Retrieved Top-3: ['tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md']
-[7/15] PASS | Q: 'How many vehicles did Tesla deliver in t...'
-    Expected: tesla_q4_2025_earnings.md | Retrieved Top-3: ['tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md']
-[8/15] PASS | Q: 'What were the energy storage deployments...'
-    Expected: tesla_q4_2025_earnings.md | Retrieved Top-3: ['tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md']
-[9/15] PASS | Q: 'How is Tesla's Optimus humanoid robot be...'
-    Expected: tesla_q4_2025_earnings.md | Retrieved Top-3: ['tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md']
-[10/15] PASS | Q: 'What is Elon Musk's outlook on AI comput...'
-    Expected: tesla_q4_2025_earnings.md | Retrieved Top-3: ['tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md', 'sample_q1_earnings.md']
-[11/15] PASS | Q: 'What were the total revenue and net inco...'
-    Expected: sample_q1_earnings.md | Retrieved Top-3: ['sample_q1_earnings.md', 'sample_q1_earnings.md', 'q2_earnings.md']
-[12/15] PASS | Q: 'What is OmniMind Enterprise and its cont...'
-    Expected: sample_q1_earnings.md | Retrieved Top-3: ['sample_q1_earnings.md', 'sample_q1_earnings.md', 'tesla_q4_2025_earnings.md']
-[13/15] PASS | Q: 'What new features does CloudSecure versi...'
-    Expected: sample_q1_earnings.md | Retrieved Top-3: ['sample_q1_earnings.md', 'tesla_q4_2025_earnings.md', 'tesla_q4_2025_earnings.md']
-[14/15] PASS | Q: 'What is GlobalTech's projected revenue f...'
-    Expected: sample_q1_earnings.md | Retrieved Top-3: ['sample_q1_earnings.md', 'sample_q1_earnings.md', 'q2_earnings.md']
-[15/15] PASS | Q: 'How much is GlobalTech's ongoing share r...'
-    Expected: sample_q1_earnings.md | Retrieved Top-3: ['sample_q1_earnings.md', 'sample_q1_earnings.md', 'q2_earnings.md']
-
---- Evaluation Results ---
-Total Questions: 15
-Top-1 Accuracy: 15/15 (100.0%)
-Top-3 Accuracy: 15/15 (100.0%)
+Questions:              24
+Right passage, first:   20/24
+Right passage, top 3:   24/24
+Right document, top 3:  24/24
+Mean reciprocal rank:   0.910
