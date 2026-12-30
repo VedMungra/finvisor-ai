@@ -525,6 +525,7 @@ def search_documents(query: str, state: Annotated[dict, InjectedState], config: 
     Write the query in the words a company report would use, not the user's words: for "how much do
     they owe", search "consolidated balance sheets total liabilities". Search once per fact.
     """
+    logger.info(f"Searching again for '{query}'...")
     user_id = (config.get("configurable") or {}).get("user_id") or SHARED_OWNER
     pages = get_retriever_instance().pages(
         query, state.get("source_filename"), user_id, limit=PAGES_PER_SEARCH
@@ -634,7 +635,7 @@ def search_again_node(state: AgentState):
     except Exception as e:
         logger.warning(f"Could not reword the search ({e}); searching for the question itself.")
         query = question
-    logger.info(f"The first passages didn't answer this. Searching again for '{query}'.")
+    logger.info("The first passages didn't answer this.")
     call = {"name": "search_documents", "args": {"query": query}, "id": f"again-{uuid.uuid4().hex[:12]}"}
     gave_up = [RemoveMessage(id=state["messages"][-1].id)]
     return {"messages": gave_up + [AIMessage(content="", tool_calls=[call])]}

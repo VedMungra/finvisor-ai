@@ -1,7 +1,7 @@
 """What the model is told, and how retrieved text and history are put in front of it."""
 import os
 import re
-from typing import Sequence
+from typing import Optional, Sequence
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 
@@ -33,7 +33,7 @@ If the message already makes sense on its own, return it unchanged. Return only 
 
 
 SEARCH_AGAIN_PROMPT = """The first passages found in a company report did not answer the user's question.
-Write one short search query for the passage that would: use the words such a report uses, like the name of a statement, a line item or a heading, and keep the year.
+Write one short search query for the passage that would: use the words such a report uses, like the name of a statement, a line item or a heading, and keep a year only if the question has one.
 Return only the query."""
 
 
@@ -49,6 +49,22 @@ def context_message(context: str) -> HumanMessage:
     uploaded file or web page carried the same authority as our own instructions."""
     safe = re.sub(r"<(/?)\s*retrieved_context", r"&lt;\1retrieved_context", context, flags=re.I)
     return HumanMessage(content=f"<retrieved_context>\n{safe}\n</retrieved_context>")
+
+
+def fit(messages: Sequence[BaseMessage], limit: Optional[int]) -> Sequence[BaseMessage]:
+    """Shortens retrieved text until the request is within `limit` characters, oldest text first."""
+    excess = sum(len(str(m.content)) for m in messages) - limit if limit else 0
+    fitted = list(messages)
+    for n, message in enumerate(fitted):
+        text = message.content
+        retrieved = isinstance(message, ToolMessage) or str(text).startswith("<retrieved_context>")
+        if excess <= 0 or not retrieved or not isinstance(text, str) or len(text) <= 1500:
+            continue
+        kept = max(1500, len(text) - excess)
+        excess -= len(text) - kept
+        end = "\n</retrieved_context>" if text.startswith("<retrieved_context>") else ""
+        fitted[n] = message.model_copy(update={"content": f"{text[:kept]}\n[shortened]{end}"})
+    return fitted
 
 
 MAX_HISTORY_TURNS = int(os.getenv("AGENT_MAX_HISTORY_TURNS", "6"))

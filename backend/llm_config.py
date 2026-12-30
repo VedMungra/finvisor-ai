@@ -8,6 +8,8 @@ import time
 import warnings
 from urllib.parse import urlparse
 
+from prompts import fit
+
 logger = logging.getLogger("LLMConfig")
 
 # langchain-openai logs this for every structured reply. It is harmless.
@@ -61,6 +63,10 @@ except ValueError:
 
 # A healthy connection opens in well under a second. Waiting longer only delays the next provider.
 CONNECT_TIMEOUT_SECONDS = 5
+CONNECTION_ROUNDS = 3
+
+# Groq's free plan rejects a request above 8,000 tokens. The tool descriptions take about 2,000.
+MAX_REQUEST_CHARS = {"groq": int(os.getenv("GROQ_MAX_REQUEST_CHARS") or 18000)}
 
 
 def _http_timeout():
@@ -608,6 +614,7 @@ class LLMChainError(RuntimeError):
 
     def __init__(self, message: str, is_config_error: bool = False):
         super().__init__(message)
+        self.connection_dropped = False
         self.is_config_error = is_config_error
 
 
@@ -675,12 +682,34 @@ def _plan_chain(role: str) -> dict:
     return plan
 
 
+def _connection_dropped(e: Exception) -> bool:
+    """Whether the request never reached the provider, so that trying again may simply work."""
+    while e is not None:
+        if type(e).__name__ in ("ConnectTimeout", "ConnectError", "ConnectionResetError"):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
 def _run_chain(role: str, attempt, vision: bool = False):
-    """Runs `attempt(provider)` against each usable provider in the role's chain, in order."""
+    """Runs `attempt(provider)` on each provider in turn. On a poor connection every provider can
+    fail within seconds, and the next attempt often gets through, so then it goes round again."""
+    for rounds_left in reversed(range(CONNECTION_ROUNDS)):
+        try:
+            return _run_chain_once(role, attempt, vision)
+        except LLMChainError as e:
+            if not (e.connection_dropped and rounds_left):
+                raise
+            logger.warning(f"[{role}] The internet connection dropped. Trying every provider again.")
+            time.sleep(1)
+
+
+def _run_chain_once(role: str, attempt, vision: bool = False):
     plan = _plan_chain(role)
     usable = plan["usable"]
     last_error = None
     last_provider = None
+    dropped = False
 
     for index, provider in enumerate(usable):
         is_last = index == len(usable) - 1
@@ -696,6 +725,7 @@ def _run_chain(role: str, attempt, vision: bool = False):
             except Exception as e:
                 kind = _classify_error(e)
                 hint = _failure_hint(provider, kind)
+                dropped = dropped or (provider != "ollama" and _connection_dropped(e))
 
                 if kind == "connection / provider unreachable":
                     _evict_client(provider, vision)
@@ -725,11 +755,13 @@ def _run_chain(role: str, attempt, vision: bool = False):
                 break
 
     detail = f"{_classify_error(last_error)}: {last_error}" if last_error else "unknown"
-    raise LLMChainError(
+    error = LLMChainError(
         f"All providers failed for the '{role}' role. Chain tried: {usable} "
         f"(source: {plan['source']}). Last failure was '{last_provider}' -- {detail}. "
         f"{_failure_hint(last_provider, _classify_error(last_error)) if last_error else ''}"
-    ) from last_error
+    )
+    error.connection_dropped = dropped
+    raise error from last_error
 
 
 # --- Response normalisation. Chat models return .content as either a plain string or a list of ---
@@ -958,7 +990,7 @@ class _BoundFallbackLLM:
         role = self._parent.role
         return _run_chain(
             role,
-            lambda p: _get_cached_text_llm(p, role).bind_tools(self._tools).invoke(messages),
+            lambda p: _get_cached_text_llm(p, role).bind_tools(self._tools).invoke(fit(messages, MAX_REQUEST_CHARS.get(p))),
         )
 
 
