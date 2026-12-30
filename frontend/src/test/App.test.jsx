@@ -89,13 +89,14 @@ test('validation errors are readable', async () => {
 test('answers show their sources and flag made-up ones', async () => {
   routes['POST /chat/stream'] = () => answer({
     response: 'Sales were $119.6 billion.',
-    sources: [{ name: 'apple.pdf', page: 3, url: null, snippet: 'Total net sales 119.6' }],
+    sources: ['Total net sales 119.6', 'Services 23.1'].map((snippet) => ({ name: 'apple.pdf', page: 3, url: null, snippet })),
     unverified_citations: ['ghost.pdf'],
   });
   open();
   await signIn(USERS.a);
   await ask('sales?');
-  await screen.findByText('apple.pdf, p. 3');
+  await screen.findByText('apple.pdf, p. 3 (2 passages)');
+  expect(screen.getByText(/Services 23.1/)).toBeTruthy();
   expect(screen.getByRole('note').textContent).toContain('ghost.pdf');
 });
 

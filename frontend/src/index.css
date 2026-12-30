@@ -50,6 +50,7 @@ body {
 .sidebar {
   width: 300px;
   flex-shrink: 0;
+  overflow-y: auto;
   box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
 }
 
@@ -128,8 +129,8 @@ body {
   gap: 8px;
   margin-bottom: 24px;
   overflow-y: auto;
-  flex-grow: 1;
-  min-height: 0;
+  /* Fills the free space, but on a short screen the sidebar scrolls instead of squeezing this. */
+  flex: 1 0 240px;
   padding-right: 8px;
 }
 

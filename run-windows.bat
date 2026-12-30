@@ -52,6 +52,12 @@ if not exist venv\samples-loaded.txt (
   "%PY%" backend\ingest.py || goto failed
   echo done > venv\samples-loaded.txt
 )
+rem Keep people signed in across restarts, unless .env sets its own key.
+findstr /r /b "JWT_SECRET_KEY=." backend\.env >nul 2>&1
+if errorlevel 1 (
+  if not exist venv\sign-in-key.txt "%PY%" -c "import secrets; print(secrets.token_urlsafe(48))" > venv\sign-in-key.txt
+  set /p JWT_SECRET_KEY=<venv\sign-in-key.txt
+)
 echo starting > "%LOG%"
 start "Finvisor backend" cmd /k ""%~f0" backend"
 curl -s -o nul http://localhost:5173

@@ -5,9 +5,13 @@ import logging
 import socket
 import threading
 import time
+import warnings
 from urllib.parse import urlparse
 
 logger = logging.getLogger("LLMConfig")
+
+# langchain-openai logs this for every structured reply. It is harmless.
+warnings.filterwarnings("ignore", message="Pydantic serializer warnings")
 
 ROLES = ("grader", "synthesis", "vision")
 
@@ -54,6 +58,15 @@ try:
     LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "45"))
 except ValueError:
     LLM_TIMEOUT_SECONDS = 45.0
+
+# A healthy connection opens in well under a second. Waiting longer only delays the next provider.
+CONNECT_TIMEOUT_SECONDS = 5
+
+
+def _http_timeout():
+    import httpx
+    return httpx.Timeout(LLM_TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS)
+
 
 _client_lock = threading.RLock()
 _text_llm_cache = {}
@@ -467,7 +480,7 @@ def _build_openai_llm(spec: dict):
     no separate vision client to build."""
     from langchain_openai import ChatOpenAI
 
-    kwargs = {"model": spec["model"], "max_retries": 0, "timeout": LLM_TIMEOUT_SECONDS}
+    kwargs = {"model": spec["model"], "max_retries": 0, "timeout": _http_timeout()}
     if _openai_supports_temperature(spec["model"]):
         kwargs["temperature"] = 0
     else:
@@ -499,7 +512,7 @@ def _build_text_llm(spec: dict):
     if provider == "groq":
         from langchain_groq import ChatGroq
         return ChatGroq(
-            model=spec["model"], temperature=0, max_retries=0, timeout=LLM_TIMEOUT_SECONDS
+            model=spec["model"], temperature=0, max_retries=0, timeout=_http_timeout()
         )
     if provider == "ollama":
         from langchain_ollama import ChatOllama

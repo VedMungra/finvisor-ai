@@ -53,18 +53,31 @@ export function ChartImage({ data }) {
 /** Shows which passages an answer relied on, and flags any it cites but was never given. */
 export function SourceList({ sources, unverified }) {
   if (!sources?.length && !unverified?.length) return null;
+
+  // Several passages often come from one page; show them under one label.
+  const groups = new Map();
+  for (const s of sources || []) {
+    const label = s.page ? `${s.name}, p. ${s.page}` : s.name;
+    groups.set(label, [...(groups.get(label) || []), s]);
+  }
+
   return (
     <div className="source-list">
-      {sources?.map((s) => {
-        const label = s.page ? `${s.name}, p. ${s.page}` : s.name;
-        return /^https?:\/\//.test(s.url || '') ? (
-          <a key={label} className="source-chip" href={s.url} title={s.snippet} target="_blank" rel="noopener noreferrer">
-            {new URL(s.url).hostname}
+      {[...groups].map(([label, passages]) => {
+        const url = passages[0].url || '';
+        return /^https?:\/\//.test(url) ? (
+          <a key={label} className="source-chip" href={url} title={passages[0].snippet} target="_blank" rel="noopener noreferrer">
+            {new URL(url).hostname}
           </a>
         ) : (
-          <details key={`${label}-${s.snippet}`} className="source-chip">
-            <summary>{label}</summary>
-            <p>{s.snippet}…</p>
+          <details key={label} className="source-chip">
+            <summary>
+              {label}
+              {passages.length > 1 && ` (${passages.length} passages)`}
+            </summary>
+            {passages.map((s) => (
+              <p key={s.snippet}>{s.snippet}…</p>
+            ))}
           </details>
         );
       })}

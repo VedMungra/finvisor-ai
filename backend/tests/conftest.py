@@ -81,6 +81,7 @@ class FakeLLM:
         self.reply = lambda messages: AIMessage(content="ok")
         self.rewrite = lambda messages: AIMessage(content="")
         self.relevant = "yes"
+        self.graded = 0
 
     def for_role(self, role):
         return _Role(self, role)
@@ -117,6 +118,7 @@ class _Structured:
 
     def invoke(self, prompt):
         if "binary_score" in self.schema.model_fields:
+            self.llm.graded += 1
             return self.schema(binary_score=self.llm.relevant)
         return self.schema(questions=["First?", "Second?"])
 

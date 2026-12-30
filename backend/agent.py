@@ -283,6 +283,12 @@ def _source_label(source: dict) -> str:
     return f"{source['name']}, p. {source['page']}" if source.get("page") else source["name"]
 
 
+def route_after_retrieve(state: AgentState) -> Literal["grade_documents", "generate"]:
+    """Grading only decides whether to search the web, which a question about a chosen document
+    never does. Skipping it there saves a model call."""
+    return "generate" if state.get("source_filename") else "grade_documents"
+
+
 def retrieve_node(state: AgentState, config: RunnableConfig):
     """Retrieves context from ChromaDB based on the current question."""
     question = state.get("question") or _latest_question(state.get("messages", []))
@@ -657,7 +663,7 @@ def should_continue(state: AgentState) -> Literal["tools", "retrieve", "force_an
 # Conditional routing logic for web search
 def decide_to_generate(state: AgentState) -> Literal["generate", "web_search"]:
     """Determines whether to generate an answer, or route to web search."""
-    if state.get("web_search_required", False) and not state.get("source_filename"):
+    if state.get("web_search_required"):
         return "web_search"
     else:
         return "generate"
@@ -677,7 +683,7 @@ for name, node in {
 
 workflow.add_edge(START, "prepare")
 workflow.add_conditional_edges("prepare", route_after_prepare, ["retrieve", "generate"])
-workflow.add_edge("retrieve", "grade_documents")
+workflow.add_conditional_edges("retrieve", route_after_retrieve, ["grade_documents", "generate"])
 workflow.add_conditional_edges("grade_documents", decide_to_generate, ["web_search", "generate"])
 workflow.add_edge("web_search", "generate")
 workflow.add_conditional_edges("generate", should_continue, ["tools", "retrieve", "force_answer", END])
@@ -690,7 +696,6 @@ graph = workflow.compile(checkpointer=memory)
 
 # What the user sees while each step runs. The key is the step that just finished.
 _NEXT_STEP = {
-    "retrieve": "Checking the passages",
     "web_search": "Writing the answer",
     "tools": "Writing the answer",
 }
@@ -710,9 +715,10 @@ def _status_after(node: str, update: dict, scoped: bool) -> Optional[str]:
     update = update or {}
     if node == "prepare":
         return "Choosing the right data" if update.get("fast_path") else "Searching your documents"
+    if node == "retrieve":
+        return "Writing the answer" if scoped else "Checking the passages"
     if node == "grade_documents":
-        search = update.get("web_search_required") and not scoped
-        return "Searching the web" if search else "Writing the answer"
+        return "Searching the web" if update.get("web_search_required") else "Writing the answer"
     if node == "generate":
         calls = getattr((update.get("messages") or [None])[-1], "tool_calls", None)
         return _TOOL_STEPS.get(calls[0]["name"], "Using a tool") if calls else None

@@ -185,5 +185,16 @@ def test_a_stalled_provider_is_given_up_on(monkeypatch):
         monkeypatch.setenv(name, "test")
     for provider, field in [("openai", "request_timeout"), ("groq", "request_timeout"),
                             ("gemini", "timeout"), ("claude", "default_request_timeout")]:
-        built = llm_config._build_text_llm(llm_config._text_llm_spec(provider))
-        assert getattr(built, field) == llm_config.LLM_TIMEOUT_SECONDS, provider
+        limit = getattr(llm_config._build_text_llm(llm_config._text_llm_spec(provider)), field)
+        assert getattr(limit, "read", limit) == llm_config.LLM_TIMEOUT_SECONDS, provider
+        if provider in ("openai", "groq"):
+            assert limit.connect == llm_config.CONNECT_TIMEOUT_SECONDS
+
+
+def test_a_question_about_a_chosen_document_is_not_graded(asha, llm):
+    asha.upload("a.md", "# A\n\nnet sales were 119")
+    llm.relevant = "no"
+    asha.ask("net sales?", source_filename="a.md")
+    assert llm.graded == 0 and llm.saw("119")
+    asha.ask("net sales?", thread="t2")
+    assert llm.graded == 1 and not llm.saw("119")

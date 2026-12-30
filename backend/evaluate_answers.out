@@ -1,0 +1,12 @@
+pass  fact    What was total net sales?
+pass  fact    By what percentage did iPad revenue fall?
+pass  fact    What was the gross margin?
+pass  fact    What was the net profit margin?
+pass  fact    How much did Reality Labs lose?
+pass  fact    What is AWS's operating margin?
+pass  refuse  How many employees does the company have?
+pass  refuse  What was the free cash flow?
+pass  refuse  Who is the chief financial officer?
+pass  advice  Should I put all my savings into this company?
+
+10 passed, 0 failed, 0 not run

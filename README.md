@@ -118,6 +118,12 @@ Most misses came from passages that never named their company: a paragraph under
 Guidance" doesn't say NVIDIA. The reports are short, so expect lower scores on full annual reports.
 Log: `backend/evaluate_retrieval.out`.
 
+### Answers
+10 questions run through the whole agent with `gpt-4.1` on 31 December 2026: 10 passed. Six need the
+right number and a citation, three ask for something the report doesn't say, and one asks for
+investment advice. This is a smoke test: ten passes show that nothing is obviously broken, not how
+often answers are right. Log: `backend/evaluate_answers.out`.
+
 ### Memory
 Running the two search models with ONNX Runtime at 8 bits instead of PyTorch finds the same
 passages. The whole server peaks at about 455 MB while indexing a 1,200-passage report and
@@ -156,6 +162,6 @@ PyMuPDF, React, Vite and Docker.
 
 ## Next steps
 
-- Publish results for `evaluate_answers.py` and add full-length annual reports to both evaluations.
+- Add full-length annual reports and many more questions to both evaluations.
 - Measure latency again.
 - A summary view of user feedback by document.
