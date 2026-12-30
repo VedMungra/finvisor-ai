@@ -169,6 +169,11 @@ function Workspace() {
   const threadsRef = useRef(threads);
 
   const docKey = activeDocument || GLOBAL_KEY;
+  // The server lists the samples together with the user's own uploads, which only they can see.
+  const documentGroups = [
+    { title: 'Your documents', note: 'Only you can see these.', docs: documents.filter((d) => deletable.includes(d)) },
+    { title: 'Sample reports', note: 'Shared with every account.', docs: documents.filter((d) => !deletable.includes(d)) },
+  ].filter((group) => group.docs.length > 0);
   const currentMessages = chats[docKey] || EMPTY_MESSAGES;
   const isPending = pendingKey !== null;
   const messageCount = currentMessages.length;
@@ -746,30 +751,36 @@ function Workspace() {
             <Globe size={16} style={{ marginRight: '8px' }} />
             <span>Global Agent</span>
           </div>
-          {documents.map((doc) => (
-            <div
-              key={doc}
-              className={`doc-item ${activeDocument === doc ? 'active' : ''}`}
-              onClick={() => selectDocument(doc)}
-              onKeyDown={(e) => handleDocKeyDown(e, doc)}
-              role="button"
-              tabIndex={0}
-              title={doc}
-            >
-              <Database size={16} style={{ marginRight: '8px', flexShrink: 0 }} />
-              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>{doc}</span>
-              {deletable.includes(doc) && (
-                <button
-                  type="button"
-                  className="doc-delete-btn"
-                  onClick={(e) => handleDeleteDocument(e, doc)}
-                  title="Delete this document"
-                  aria-label={`Delete ${doc}`}
-                >
-                  <Trash2 size={14} />
-                </button>
-              )}
-            </div>
+          {documentGroups.map(({ title, note, docs }) => (
+            <section key={title} className="doc-group" aria-label={title}>
+              <h4 className="doc-group-title">{title}</h4>
+              {note && <p className="doc-group-note">{note}</p>}
+              {docs.map((doc) => (
+                  <div
+                    key={doc}
+                    className={`doc-item ${activeDocument === doc ? 'active' : ''}`}
+                    onClick={() => selectDocument(doc)}
+                    onKeyDown={(e) => handleDocKeyDown(e, doc)}
+                    role="button"
+                    tabIndex={0}
+                    title={doc}
+                  >
+                    <Database size={16} style={{ marginRight: '8px', flexShrink: 0 }} />
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flex: 1 }}>{doc}</span>
+                    {deletable.includes(doc) && (
+                      <button
+                        type="button"
+                        className="doc-delete-btn"
+                        onClick={(e) => handleDeleteDocument(e, doc)}
+                        title="Delete this document"
+                        aria-label={`Delete ${doc}`}
+                      >
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  </div>
+              ))}
+            </section>
           ))}
 
           {documentsError && (

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import App from '../App';
 import { AuthProvider } from '../AuthContext';
@@ -156,4 +156,21 @@ test('an unreachable server is explained on the sign-in page', async () => {
   await userEvent.type(screen.getByLabelText('Password'), 'password1');
   await userEvent.click(screen.getByRole('button', { name: 'Sign In' }));
   expect((await screen.findByRole('alert')).textContent).toContain('waking up');
+});
+
+test('your uploads and the shared samples are listed separately', async () => {
+  open();
+  await signIn(USERS.a);
+  const mine = await screen.findByRole('region', { name: 'Your documents' });
+  const samples = screen.getByRole('region', { name: 'Sample reports' });
+  expect(within(mine).getByText('mine.pdf') && within(samples).getByText('sample.md')).toBeTruthy();
+  expect(within(mine).queryByText('sample.md')).toBeNull();
+});
+
+test('a new account sees only the samples', async () => {
+  routes['GET /documents'] = () => json({ documents: ['sample.md'], deletable: [] });
+  open();
+  await signIn(USERS.a);
+  await screen.findByRole('region', { name: 'Sample reports' });
+  expect(screen.queryByRole('region', { name: 'Your documents' })).toBeNull();
 });

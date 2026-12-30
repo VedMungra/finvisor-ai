@@ -1279,3 +1279,24 @@ body {
 .logo-mark {
   -webkit-text-fill-color: initial;
 }
+
+/* Your documents / Sample reports */
+.doc-group {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.doc-group-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.doc-group-note {
+  margin: -6px 0 0;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
