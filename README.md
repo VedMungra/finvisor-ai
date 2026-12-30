@@ -119,12 +119,12 @@ Most misses came from passages that never named their company: a paragraph under
 Guidance" doesn't say NVIDIA. The reports are short, so expect lower scores on full annual reports.
 Log: `backend/evaluate_retrieval.out`.
 
-#**Long PDFs.** A 300-page report has hundreds of passages that mean nearly the same thing, so search by
+**Long PDFs.** A 300-page report has hundreds of passages that mean nearly the same thing, so search by
 meaning alone misses single facts. A word search (BM25, `backend/word_search.py`) runs beside it, and
 its two best matches always reach the model. Summaries of long reports are read in at most 12 parts by
 the cheaper model, and say so if a part couldn't be read in time. Scanned PDFs without text are refused.
 
-## Answers
+### Answers
 10 questions run through the whole agent with `gpt-4.1` on 31 December 2026: 10 passed. Six need the
 right number and a citation, three ask for something the report doesn't say, and one asks for
 investment advice. This is a smoke test: ten passes show that nothing is obviously broken, not how
