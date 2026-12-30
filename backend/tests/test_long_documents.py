@@ -150,3 +150,37 @@ def test_a_hash_in_a_pdf_table_does_not_hide_the_page_number(monkeypatch):
     monkeypatch.setattr(ingest, "PdfReader", lambda data: type("R", (), {"pages": [page(), page()]}))
     chunks = ingest.split_document(ingest.extract_text_from_pdf(b""), "r.pdf")
     assert [c.metadata["heading"] for c in chunks] == ["r > Page 1", "r > Page 2"]
+
+
+@pytest.mark.parametrize("answer, searches", [
+    ("The report does not state this.", 1),
+    ("I don't know.", 1),
+    ("I couldn\u2019t find it, but I can search the document again.", 1),
+    ("Deposits were 110239.", 0),
+])
+def test_an_answer_that_gives_up_is_replaced_after_another_search(asha, llm, answer, searches):
+    asha.upload("bank.md", BALANCE)
+    llm.rewrite = lambda messages: AIMessage(content='"consolidated balance sheets"')
+    llm.reply = lambda messages: AIMessage(
+        content="Deposits, 110239 [Source: bank.md, p. 98]" if isinstance(messages[-1], ToolMessage) else answer
+    )
+    reply = asha.ask("What do they owe most of?", source_filename="bank.md").json()["response"]
+    assert "110239" in reply
+    assert len(llm.sent) == 1 + searches
+    if searches:  # The search used the reworded query, not the question.
+        call = next(m for m in llm.last if getattr(m, "tool_calls", None))
+        assert call.tool_calls[0]["args"] == {"query": "consolidated balance sheets"}
+    assert not searches or not any(answer in str(m.content) for m in llm.last)
+
+
+def test_giving_up_twice_ends_the_search(asha, llm):
+    asha.upload("bank.md", BALANCE)
+    llm.reply = lambda messages: AIMessage(content="The report does not state this.")
+    assert asha.ask("Super Bowl?", source_filename="bank.md").json()["response"] == "The report does not state this."
+    assert len(llm.sent) == 2
+
+
+def test_market_answers_without_documents_do_not_trigger_a_search(asha, llm):
+    llm.reply = lambda messages: AIMessage(content="I don't know.")
+    asha.ask("What is the price of AAPL stock?")
+    assert not any(isinstance(m, ToolMessage) for m in llm.last)

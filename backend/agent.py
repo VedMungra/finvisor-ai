@@ -13,6 +13,7 @@ import math
 import os
 import re
 import threading
+import uuid
 from collections import OrderedDict
 from typing import Annotated, Any, Iterator, Literal, Optional, Sequence, TypedDict
 
@@ -47,6 +48,7 @@ from market_tools import (
 from prompts import (
     BASE_SYSTEM_PROMPT,
     REWRITE_PROMPT,
+    SEARCH_AGAIN_PROMPT,
     build_system_prompt,
     context_message,
     sendable_history,
@@ -598,6 +600,46 @@ def generate_node(state: AgentState):
     return {"messages": [response]}
 
 
+# An answer that gives up. Models often do this without searching again, although told to.
+_GIVES_UP_RE = re.compile(
+    r"\b(?:do(?:es)?|did|could|can|was|were|is|are)(?: not|n['’]t|not) (?:\w+ly |able to )?"
+    r"(?:know|state|contain|mention|provide|specify|say|include|disclose|give|find|determine|address|"
+    r"report|available|stated|mentioned|provided|specified|disclosed|included)"
+    r"|\b(?:no|any) (?:\w+ )?(?:information|mention|reference|data)\b|\bunable to\b|search (?:\w+ ){0,3}again",
+    re.I,
+)
+
+
+def _gave_up_early(state: AgentState) -> bool:
+    """Whether the answer says something is missing from the documents after only one search."""
+    messages = list(state.get("messages", []))
+    if not messages or not state.get("context"):
+        return False
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            break
+        if getattr(message, "name", None) == "search_documents":
+            return False
+    return bool(_GIVES_UP_RE.search(_message_text(messages[-1])))
+
+
+def search_again_node(state: AgentState):
+    """Replaces an answer that gave up with another search, in the words a report would use."""
+    question = state.get("search_query") or state.get("question", "")
+    try:
+        reply = get_llm_for_role("grader").invoke(
+            [SystemMessage(content=SEARCH_AGAIN_PROMPT), HumanMessage(content=question)]
+        )
+        query = _message_text(reply).strip().strip('"')[:300] or question
+    except Exception as e:
+        logger.warning(f"Could not reword the search ({e}); searching for the question itself.")
+        query = question
+    logger.info(f"The first passages didn't answer this. Searching again for '{query}'.")
+    call = {"name": "search_documents", "args": {"query": query}, "id": f"again-{uuid.uuid4().hex[:12]}"}
+    gave_up = [RemoveMessage(id=state["messages"][-1].id)]
+    return {"messages": gave_up + [AIMessage(content="", tool_calls=[call])]}
+
+
 def _collect_tool_findings(messages: Sequence[BaseMessage], limit_chars: int = 24000) -> str:
     """Flattens the ToolMessages into plain text for a final synthesis pass, keeping the latest."""
     findings = []
@@ -680,7 +722,7 @@ def force_answer_node(state: AgentState):
 # --- Routing ---
 
 # Conditional routing logic for generation to tools
-def should_continue(state: AgentState) -> Literal["tools", "retrieve", "force_answer", END]:
+def should_continue(state: AgentState) -> Literal["tools", "retrieve", "search_again", "force_answer", END]:
     """Routes after generation: another tool round, a fast-path rescue, a forced answer, or done."""
     messages = list(state.get("messages", []))
     last_message = messages[-1] if messages else None
@@ -704,7 +746,7 @@ def should_continue(state: AgentState) -> Literal["tools", "retrieve", "force_an
         logger.info("Fast path produced no tool call -- falling back to the full retrieval pipeline.")
         return "retrieve"
 
-    return END
+    return "search_again" if _gave_up_early(state) else END
 
 
 # Conditional routing logic for web search
@@ -724,6 +766,7 @@ for name, node in {
     "web_search": web_search_node,
     "generate": generate_node,
     "tools": tools_node,
+    "search_again": search_again_node,
     "force_answer": force_answer_node,
 }.items():
     workflow.add_node(name, node)
@@ -733,7 +776,8 @@ workflow.add_conditional_edges("prepare", route_after_prepare, ["retrieve", "gen
 workflow.add_conditional_edges("retrieve", route_after_retrieve, ["grade_documents", "generate"])
 workflow.add_conditional_edges("grade_documents", decide_to_generate, ["web_search", "generate"])
 workflow.add_edge("web_search", "generate")
-workflow.add_conditional_edges("generate", should_continue, ["tools", "retrieve", "force_answer", END])
+workflow.add_conditional_edges("generate", should_continue, ["tools", "retrieve", "search_again", "force_answer", END])
+workflow.add_edge("search_again", "tools")
 workflow.add_edge("tools", "generate")
 workflow.add_edge("force_answer", END)
 
@@ -767,7 +811,7 @@ def _status_after(node: str, update: dict, scoped: bool) -> Optional[str]:
         return "Writing the answer" if scoped else "Checking the passages"
     if node == "grade_documents":
         return "Searching the web" if update.get("web_search_required") else "Writing the answer"
-    if node == "generate":
+    if node in ("generate", "search_again"):
         calls = getattr((update.get("messages") or [None])[-1], "tool_calls", None)
         return _TOOL_STEPS.get(calls[0]["name"], "Using a tool") if calls else None
     return _NEXT_STEP.get(node)

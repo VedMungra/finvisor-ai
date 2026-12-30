@@ -6,6 +6,7 @@ through visible_filter(), so one user's documents can't reach another's answers.
 import logging
 import os
 import threading
+from itertools import zip_longest
 from typing import Optional
 
 from langchain_chroma import Chroma
@@ -94,12 +95,18 @@ class TwoStageRetriever:
     def pages(
         self, query: str, source_filename: Optional[str], user_id: str, limit: int
     ) -> list[Document]:
-        """The whole pages (or sections) around the best matches, best first."""
+        """The whole pages (or sections) around the best matches by meaning and by words, taking
+        turns: a report's own terms find some pages that nothing else does."""
         pages, seen = [], set()
-        for match in self.invoke(query, source_filename, user_id):
+        found = self.invoke(query, source_filename, user_id)
+        by_words = self._word_matches(query, self.visible_filter(user_id, source_filename)) if found else []
+        turns = [match for pair in zip_longest(found, by_words) for match in pair if match]
+        for match in turns:
             m = match.metadata
             section = {key: m[key] for key in ("user_id", "source", "heading") if key in m}
-            if tuple(section.values()) in seen or len(pages) == limit:
+            if len(pages) == limit:
+                break
+            if tuple(section.values()) in seen:
                 continue
             seen.add(tuple(section.values()))
             data = self.vectorstore.get(
