@@ -133,12 +133,10 @@ class TwoStageRetriever:
             where = self.visible_filter(user_id, source_filename)
             docs = self.vectorstore.similarity_search(query, k=self.shortlist, filter=where)
             word_matches = self._word_matches(query, where)
-            seen = {doc.id for doc in docs}
-            docs += [doc for doc in word_matches if doc.id not in seen]
         except Exception as e:
             logger.error(f"Vector search failed in '{CHROMA_DB_DIR}': {e}", exc_info=True)
             return []
-        if not docs:
+        if not docs:  # Then there are no word matches either: both searched the same passages.
             logger.info(f"No passages found for '{query}' (document: {source_filename}).")
             return []
 
@@ -149,8 +147,8 @@ class TwoStageRetriever:
             return docs[:self.keep]
         ranked = sorted(zip(docs, scores), key=lambda pair: pair[1], reverse=True)
         best = [doc for doc, _ in ranked[:self.keep]]
-        # The reranker marks down a long passage that answers in one sentence, so the closest
-        # word matches are always kept.
+        # The closest word matches are added without reranking: it marks down a long passage that
+        # answers in one sentence, and lets weaker word matches push out better passages.
         kept = {doc.id for doc in best}
         return best + [doc for doc in word_matches[:KEEP_WORD_MATCHES] if doc.id not in kept]
 
