@@ -1,0 +1,4 @@
+httpx
+mongomock>=4.3
+pytest>=8
+ruff

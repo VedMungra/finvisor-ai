@@ -165,30 +165,32 @@ def _load_bytes(filename: str) -> Optional[bytes]:
     return None
 
 
-def save_pdf(filename: str, file_bytes: bytes) -> str:
+def _pdf_key(filename: str, user_id: str) -> str:
+    """GridFS name for a PDF. Shared documents keep their plain filename, which is also how
+    every PDF was stored before documents had owners."""
+    return filename if user_id == "shared" else f"{user_id}/{filename}"
+
+
+def save_pdf(filename: str, file_bytes: bytes, user_id: str = "shared") -> str:
     """
-    Stores (or replaces) the original PDF bytes in GridFS under `filename`.
+    Stores (or replaces) one owner's PDF in GridFS.
     Returns the GridFS file id (as a string) of the stored file.
     """
-    return _save_bytes(filename, file_bytes, content_type="application/pdf", replace=True)
+    return _save_bytes(
+        _pdf_key(filename, user_id), file_bytes, content_type="application/pdf", replace=True
+    )
 
 
-def load_pdf(filename: str) -> Optional[bytes]:
-    """Retrieves the original PDF bytes for a given filename, or None if not found."""
-    return _load_bytes(filename)
+def load_pdf(filename: str, user_id: str = "shared") -> Optional[bytes]:
+    """Retrieves one owner's PDF, or None if not found."""
+    return _load_bytes(_pdf_key(filename, user_id))
 
 
-def pdf_exists(filename: str) -> bool:
-    fs = _get_fs()
-    return fs.find_one({"filename": filename}) is not None
-
-
-def delete_pdf(filename: str) -> bool:
-    """Deletes all GridFS copies stored under this filename. Returns True if anything was
-    deleted."""
+def delete_pdf(filename: str, user_id: str) -> bool:
+    """Deletes one owner's copies of a PDF. Returns True if anything was deleted."""
     fs = _get_fs()
     deleted_any = False
-    for existing in fs.find({"filename": filename}):
+    for existing in fs.find({"filename": _pdf_key(filename, user_id)}):
         fs.delete(existing._id)
         deleted_any = True
     return deleted_any

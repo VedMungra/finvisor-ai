@@ -160,6 +160,13 @@ _PROBE_TIMEOUT = 0.35
 _TAGS_TIMEOUT = 0.8
 _PROBE_TTL_SECONDS = 30.0
 
+# Without a limit, a provider that accepts the connection and then stalls uses up the whole
+# request before the next provider is tried.
+try:
+    LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "45"))
+except ValueError:
+    LLM_TIMEOUT_SECONDS = 45.0
+
 _client_lock = threading.RLock()
 _text_llm_cache = {}
 _vision_llm_cache = {}
@@ -583,7 +590,7 @@ def _text_llm_spec(provider: str, role: str = "synthesis") -> dict:
     if provider == "claude":
         return {"provider": "claude", "model": _role_model("anthropic", role, "ANTHROPIC_MODEL", "claude-sonnet-4-6")}
     if provider == "groq":
-        return {"provider": "groq", "model": _role_model("groq", role, "GROQ_MODEL", "llama-3.3-70b-versatile")}
+        return {"provider": "groq", "model": _role_model("groq", role, "GROQ_MODEL", "openai/gpt-oss-120b")}
     if provider == "ollama":
         return {
             "provider": "ollama",
@@ -628,7 +635,7 @@ def _build_openai_llm(spec: dict):
     no separate vision client to build."""
     from langchain_openai import ChatOpenAI
 
-    kwargs = {"model": spec["model"], "max_retries": 0}
+    kwargs = {"model": spec["model"], "max_retries": 0, "timeout": LLM_TIMEOUT_SECONDS}
     if _openai_supports_temperature(spec["model"]):
         kwargs["temperature"] = 0
     else:
@@ -649,13 +656,19 @@ def _build_text_llm(spec: dict):
         return _build_openai_llm(spec)
     if provider == "gemini":
         from langchain_google_genai import ChatGoogleGenerativeAI
-        return ChatGoogleGenerativeAI(model=spec["model"], temperature=0, max_retries=0)
+        return ChatGoogleGenerativeAI(
+            model=spec["model"], temperature=0, max_retries=0, timeout=LLM_TIMEOUT_SECONDS
+        )
     if provider == "claude":
         from langchain_anthropic import ChatAnthropic
-        return ChatAnthropic(model=spec["model"], temperature=0, max_retries=0)
+        return ChatAnthropic(
+            model=spec["model"], temperature=0, max_retries=0, timeout=LLM_TIMEOUT_SECONDS
+        )
     if provider == "groq":
         from langchain_groq import ChatGroq
-        return ChatGroq(model=spec["model"], temperature=0, max_retries=0)
+        return ChatGroq(
+            model=spec["model"], temperature=0, max_retries=0, timeout=LLM_TIMEOUT_SECONDS
+        )
     if provider == "ollama":
         from langchain_ollama import ChatOllama
         return ChatOllama(
@@ -672,10 +685,14 @@ def _build_vision_llm(spec: dict):
         return _build_openai_llm(spec)
     if provider == "gemini":
         from langchain_google_genai import ChatGoogleGenerativeAI
-        return ChatGoogleGenerativeAI(model=spec["model"], temperature=0, max_retries=0)
+        return ChatGoogleGenerativeAI(
+            model=spec["model"], temperature=0, max_retries=0, timeout=LLM_TIMEOUT_SECONDS
+        )
     if provider == "claude":
         from langchain_anthropic import ChatAnthropic
-        return ChatAnthropic(model=spec["model"], temperature=0, max_retries=0)
+        return ChatAnthropic(
+            model=spec["model"], temperature=0, max_retries=0, timeout=LLM_TIMEOUT_SECONDS
+        )
     if provider == "ollama":
         from langchain_ollama import ChatOllama
         return ChatOllama(

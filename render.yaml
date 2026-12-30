@@ -77,6 +77,11 @@ services:
       - key: ANTHROPIC_API_KEY
         sync: false
 
+      # --- Logins ---
+      # Render generates a private value once and keeps it across deploys.
+      - key: JWT_SECRET_KEY
+        generateValue: true
+
       # --- CORS ---
       # Must list the deployed frontend's origin. A wrong value here is invisible server-side
       # and shows up only as a browser console CORS error, so it is worth setting explicitly

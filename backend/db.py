@@ -32,6 +32,9 @@ USERS_COLLECTION = "users"
 PORTFOLIOS_COLLECTION = "portfolios"
 CHAT_HISTORY_COLLECTION = "chat_history"
 
+# Owner of the bundled sample documents. Everyone can read them; nobody can delete them.
+SHARED_OWNER = "shared"
+
 
 def _get_db():
     from mongo_client import get_db
@@ -57,8 +60,18 @@ def init_db():
     """
     db = _get_db()
 
+    # Documents used to be shared by everyone and unique on filename alone. That index would now
+    # stop two users uploading files with the same name.
     try:
-        db[DOCUMENTS_COLLECTION].create_index("filename", unique=True)
+        db[DOCUMENTS_COLLECTION].drop_index("filename_1")
+    except OperationFailure:
+        pass
+    db[DOCUMENTS_COLLECTION].update_many(
+        {"user_id": {"$exists": False}}, {"$set": {"user_id": SHARED_OWNER}}
+    )
+
+    try:
+        db[DOCUMENTS_COLLECTION].create_index([("user_id", 1), ("filename", 1)], unique=True)
     except (DuplicateKeyError, OperationFailure) as e:
         duplicates = _find_duplicate_filenames(db)
         logger.error(
@@ -127,15 +140,17 @@ def _find_duplicate_filenames(db, limit: int = 10):
         return []
 
 
-def record_document(filename: str, content_type: str, chunk_count: int, has_original_file: bool):
+def record_document(filename: str, content_type: str, chunk_count: int, has_original_file: bool,
+                    user_id: str = SHARED_OWNER):
     """Upserts a document's metadata row after successful ingestion. Re-ingesting a file with
     the same filename replaces its metadata rather than creating a duplicate entry, matching
     the unique index on `filename`."""
     db = _get_db()
     db[DOCUMENTS_COLLECTION].update_one(
-        {"filename": filename},
+        {"user_id": user_id, "filename": filename},
         {
             "$set": {
+                "user_id": user_id,
                 "filename": filename,
                 "content_type": content_type,
                 "chunk_count": chunk_count,
@@ -147,11 +162,16 @@ def record_document(filename: str, content_type: str, chunk_count: int, has_orig
     )
 
 
-def delete_document_metadata(filename: str) -> bool:
-    """Deletes a document's metadata row. Returns True if a document was deleted."""
+def delete_document_metadata(filename: str, user_id: str) -> bool:
+    """Deletes one user's metadata row for a document. Returns True if there was one."""
     db = _get_db()
-    result = db[DOCUMENTS_COLLECTION].delete_one({"filename": filename})
+    result = db[DOCUMENTS_COLLECTION].delete_one({"user_id": user_id, "filename": filename})
     return result.deleted_count > 0
+
+
+def delete_all_document_metadata(user_id: str) -> int:
+    db = _get_db()
+    return db[DOCUMENTS_COLLECTION].delete_many({"user_id": user_id}).deleted_count
 
 
 def record_feedback(thread_id: str, source_filename: str, question: str, answer: str,
@@ -171,15 +191,19 @@ def record_feedback(thread_id: str, source_filename: str, question: str, answer:
     db[FEEDBACK_COLLECTION].insert_one(doc)
 
 
-def get_all_documents():
+def get_all_documents(user_id: str):
     """
-    Returns all document metadata rows, newest first, as plain dicts ready for a FastAPI
+    Returns metadata for the documents a user can see, newest first, as plain dicts ready for a FastAPI
     JSON response. The {"_id": 0} projection drops Mongo's ObjectId field, which isn't
     JSON-serializable by default -- api.py's /documents/stats endpoint doesn't need it since
     `filename` is already the natural unique key for this collection.
     """
     db = _get_db()
-    return list(db[DOCUMENTS_COLLECTION].find({}, {"_id": 0}).sort("uploaded_at", -1))
+    return list(
+        db[DOCUMENTS_COLLECTION]
+        .find({"user_id": {"$in": [user_id, SHARED_OWNER]}}, {"_id": 0, "user_id": 0})
+        .sort("uploaded_at", -1)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -270,6 +294,16 @@ def save_chat_message(user_id: str, thread_id: str, context_key: str,
     if extra:
         doc["extra"] = extra
     db[CHAT_HISTORY_COLLECTION].insert_one(doc)
+
+
+def get_recent_chat(user_id: str, context_key: str, limit: int) -> list:
+    """Returns the last `limit` messages of a conversation, oldest first."""
+    db = _get_db()
+    cursor = db[CHAT_HISTORY_COLLECTION].find(
+        {"user_id": user_id, "context_key": context_key},
+        {"_id": 0, "role": 1, "content": 1},
+    ).sort("created_at", -1).limit(limit)
+    return list(cursor)[::-1]
 
 
 def get_chat_history(user_id: str, context_key: str) -> list:

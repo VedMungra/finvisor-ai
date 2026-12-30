@@ -50,6 +50,7 @@ import logging
 
 logger = logging.getLogger("VisionTool")
 
+from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 
 # Render caps. DPI is the *requested* resolution; the pixel and byte caps override it for
@@ -148,7 +149,9 @@ def _coerce_page_number(page_number) -> int:
 
 
 @tool
-def analyze_document_visually(source_filename: str, page_number: int, question: str) -> str:
+def analyze_document_visually(
+    source_filename: str, page_number: int, question: str, config: RunnableConfig
+) -> str:
     """
     Visually inspects a specific page of an uploaded PDF using vision-capable AI. Use this
     when a question is about a table, chart, figure, or scanned content that the plain-text
@@ -185,7 +188,12 @@ def analyze_document_visually(source_filename: str, page_number: int, question: 
 
     try:
         from mongo_storage import load_pdf
-        pdf_bytes = load_pdf(source_filename)
+        from retriever import SHARED_OWNER, get_retriever_instance
+
+        # The model chooses source_filename, so check that this user can read the document.
+        user_id = (config.get("configurable") or {}).get("user_id") or SHARED_OWNER
+        owner = get_retriever_instance().owner_of(source_filename, user_id)
+        pdf_bytes = load_pdf(source_filename, owner) if owner else None
     except Exception as e:
         logger.error(f"Failed to load PDF '{source_filename}' from storage: {e}", exc_info=True)
         return (

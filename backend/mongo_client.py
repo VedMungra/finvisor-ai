@@ -43,11 +43,11 @@ logger = logging.getLogger("MongoClient")
 MONGODB_URI = os.getenv("MONGODB_URI") or "mongodb://localhost:27017"
 MONGODB_DB_NAME = os.getenv("MONGODB_DB_NAME") or "finvisor"
 
-MAX_CONNECT_RETRIES = 4
-RETRY_DELAY_SECONDS = 3
+MAX_CONNECT_RETRIES = 2
+RETRY_DELAY_SECONDS = 1
 # Ceiling on any single backoff delay, so the total is bounded and predictable.
 RETRY_DELAY_CAP_SECONDS = 6
-SERVER_SELECTION_TIMEOUT_MS = 8000
+SERVER_SELECTION_TIMEOUT_MS = 5000
 
 _client = None
 _db = None

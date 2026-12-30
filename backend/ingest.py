@@ -61,9 +61,10 @@ from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharac
 # ingestion. The Chroma import was never used at all, and embeddings are obtained from
 # retriever.py (which uses the maintained langchain-huggingface package) so that ingestion
 # and querying cannot possibly disagree about the embedding configuration.
-from retriever import CHROMA_DB_DIR, COLLECTION_NAME, get_retriever_instance
+from retriever import CHROMA_DB_DIR, COLLECTION_NAME, SHARED_OWNER, get_retriever_instance
 
-def process_and_ingest(markdown_text: str, source_metadata: dict):
+
+def process_and_ingest(markdown_text: str, source_metadata: dict, user_id: str = SHARED_OWNER):
     """
     Implements a Hybrid Parent-Child Chunking Strategy.
 
@@ -117,6 +118,9 @@ def process_and_ingest(markdown_text: str, source_metadata: dict):
 
     # Split the document objects (which already contain metadata from the markdown splitter)
     final_splits = text_splitter.split_documents(header_splits)
+    for position, split in enumerate(final_splits):
+        split.metadata["user_id"] = user_id
+        split.metadata["position"] = position
 
     logger.info(f"Split document into {len(final_splits)} child chunks.")
 
@@ -127,20 +131,21 @@ def process_and_ingest(markdown_text: str, source_metadata: dict):
     retriever_instance = get_retriever_instance()
     vectorstore = retriever_instance.vectorstore
 
-    # Replace-on-re-ingest: drop any chunks already stored under this `source` first.
+    # Replace-on-re-ingest: drop this owner's earlier chunks for the same `source`, but only
+    # once the new ones are stored. Deleting first meant that a failed upload left the user
+    # with neither version.
     #
     # Why: Chroma's add_documents always inserts with fresh ids, so uploading the same file
     # twice used to leave two complete copies of every chunk in the collection. Retrieval then
     # returned the same passage two or three times, crowding real context out of the top-k and
     # doubling the tokens sent to the synthesis model. It also put the two persistence layers
     # into disagreement: db.record_document() upserts on `filename`, so Mongo reported one
-    # document with N chunks while Chroma actually held 2N. Deleting first makes re-ingestion
-    # idempotent and keeps the two layers describing the same reality.
+    # document with N chunks while Chroma actually held 2N.
     source_filename = source_metadata.get("source")
-    if source_filename:
-        _delete_existing_chunks(vectorstore, source_filename)
+    old_ids = _existing_chunk_ids(vectorstore, source_filename, user_id) if source_filename else []
 
     vectorstore.add_documents(documents=final_splits)
+    _delete_chunks(vectorstore, old_ids, source_filename)
 
     logger.info(
         f"Successfully vectorized and added {len(final_splits)} chunks for "
@@ -150,30 +155,33 @@ def process_and_ingest(markdown_text: str, source_metadata: dict):
     return vectorstore, len(final_splits)
 
 
-def _delete_existing_chunks(vectorstore, source_filename: str) -> int:
-    """
-    Deletes every chunk previously stored under this `source` metadata value.
+def _existing_chunk_ids(vectorstore, source_filename: str, user_id: str) -> list:
+    existing = vectorstore.get(
+        where={"$and": [{"user_id": user_id}, {"source": source_filename}]}, include=[]
+    )
+    return existing.get("ids", [])
 
-    Failures here are logged but not raised: a stale-chunk cleanup that fails degrades
-    retrieval quality (duplicate context), whereas raising would abort an otherwise perfectly
-    good ingestion and leave the user with no chunks at all for the file they just uploaded.
-    The worse outcome is the one we avoid.
-    """
+
+def _delete_chunks(vectorstore, ids: list, source_filename: str) -> None:
+    """Removes superseded chunks. A failure leaves duplicates behind, which is worth logging but
+    not worth failing an upload that has already succeeded."""
+    if not ids:
+        return
     try:
-        existing = vectorstore.get(where={"source": source_filename}, include=[])
-        ids = existing.get("ids", [])
-        if ids:
-            vectorstore.delete(ids=ids)
-            logger.info(
-                f"Replacing existing content for '{source_filename}': removed {len(ids)} stale chunk(s)."
-            )
-        return len(ids)
+        vectorstore.delete(ids=ids)
+        logger.info(f"Replaced '{source_filename}': removed {len(ids)} old chunk(s).")
     except Exception as e:
-        logger.warning(
-            f"Could not remove existing chunks for '{source_filename}' ({e}); the new chunks "
-            f"will be added alongside them, which may produce duplicate retrieval results."
-        )
-        return 0
+        logger.warning(f"Could not remove the old chunks of '{source_filename}': {e}")
+
+
+def remove_document(source_filename: str, user_id: str = SHARED_OWNER) -> int:
+    """Deletes one owner's chunks for a document. Returns how many there were."""
+    vectorstore = get_retriever_instance().vectorstore
+    ids = _existing_chunk_ids(vectorstore, source_filename, user_id)
+    if ids:
+        vectorstore.delete(ids=ids)
+    return len(ids)
+
 
 def ingest_directory(directory_path: str):
     """
@@ -210,6 +218,14 @@ def ingest_directory(directory_path: str):
         process_and_ingest(content, source_metadata)
 
 if __name__ == "__main__":
+    import sys
+
+    # Shared documents can't be deleted from the app, so this is how to remove one:
+    #   python ingest.py --remove old_report.pdf
+    if len(sys.argv) == 3 and sys.argv[1] == "--remove":
+        print(f"Removed {remove_document(sys.argv[2])} chunk(s) of '{sys.argv[2]}'.")
+        sys.exit()
+
     data_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "data"))
 
     if not os.path.exists(data_dir):

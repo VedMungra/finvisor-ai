@@ -74,12 +74,14 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from pymongo.errors import PyMongoError
 
-from langchain_core.messages import HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage
 
-from agent import app as agent_app, get_retriever_instance, get_primary_llm
-from ingest import process_and_ingest, extract_text_from_pdf
-from mongo_storage import save_pdf, load_chart
-from auth import get_current_user, get_optional_user
+from agent import app as agent_app, get_primary_llm
+from ingest import process_and_ingest, extract_text_from_pdf, remove_document
+from mongo_storage import save_pdf, load_chart, delete_pdf
+from rate_limit import RateLimiter
+from retriever import SHARED_OWNER, get_retriever_instance
+from auth import get_current_user
 from auth_routes import router as auth_router
 import db
 
@@ -144,6 +146,13 @@ API_WORKER_THREADS = max(1, _int_env("API_WORKER_THREADS", 8))
 # /health must answer quickly even when MongoDB is unreachable, so its probe uses its own
 # short timeout instead of mongo_client.py's deliberately patient retry-with-backoff.
 HEALTH_PROBE_TIMEOUT_MS = 1500
+
+# Each question costs several model calls on your API keys, so cap what one account can spend.
+_chat_limit = RateLimiter(_int_env("CHAT_PER_MINUTE", 15), 60, "questions")
+_ingest_limit = RateLimiter(_int_env("UPLOADS_PER_HOUR", 30), 3600, "uploads")
+
+# How much of a saved conversation to give back to the agent when it has no memory of it.
+RESTORED_MESSAGES = 12
 
 _blocking_executor = ThreadPoolExecutor(
     max_workers=API_WORKER_THREADS, thread_name_prefix="finvisor-work"
@@ -275,7 +284,7 @@ async def lifespan(app: FastAPI):
     moment the database comes back.
 
     The cheap reachability probe in front of init_db() matters for boot time:
-    mongo_client.get_db() deliberately retries with backoff (up to ~50s) because a flaky
+    mongo_client.get_db() deliberately retries with backoff (about 11 seconds) because a flaky
     network is usually worth waiting out on a real query. It is *not* worth blocking the
     port on at boot, so we only pay for init_db() when a 1.5s ping says the database is
     actually there.
@@ -359,6 +368,16 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(PyMongoError)
+async def database_error_handler(request: Request, exc: PyMongoError):
+    """Covers endpoints that don't handle a database outage themselves, such as login."""
+    logger.error(f"Database error on {request.method} {request.url.path}: {exc}")
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "The database is unavailable right now. Please try again shortly."},
+    )
+
+
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     """Backstop for anything raised outside the error_trap middleware (e.g. inside another
@@ -382,7 +401,7 @@ _health_probe_client = None
 def _mongodb_status() -> str:
     """
     Returns "up"/"down" for MongoDB without ever raising and without borrowing
-    mongo_client.py's retrying connection (which can block for the better part of a minute
+    mongo_client.py's retrying connection (which can block for several seconds
     by design). The probe client is created once and reused -- constructing a MongoClient
     does no I/O, and reusing it lets PyMongo's topology monitor notice on its own when the
     server comes back.
@@ -419,8 +438,8 @@ def _chroma_status() -> str:
     honest signal available.
     """
     try:
-        import agent as _agent
-        instance = getattr(_agent, "_retriever_instance", None)
+        import retriever as _retriever_module
+        instance = _retriever_module._retriever_instance
         if instance is not None:
             instance.vectorstore.get(limit=1, include=[])
             return "up"
@@ -449,9 +468,8 @@ def health():
     with a per-dependency verdict rather than failing outright -- "the API is alive but
     MongoDB is down" is a far more actionable answer than a connection error.
 
-    `providers` reports, per role, which model provider is currently usable and why the
-    others were skipped. This is deliberately part of the health payload rather than a
-    separate endpoint: by far the most common way this app "breaks" is not a crash but a
+    `providers.ok` says whether every role has a usable model provider; /health/providers has the
+    detail. By far the most common way this app "breaks" is not a crash but a
     provider silently dropping out of a chain -- an exhausted free-tier quota, an empty
     ANTHROPIC_API_KEY, an Ollama model that was configured but never pulled. Those all
     degrade quietly via the fallback chain, so without somewhere to look you only find out
@@ -459,19 +477,28 @@ def health():
     providers and is itself wrapped so it cannot throw, which keeps the "never slow, never
     raises" contract intact.
     """
-    try:
-        from llm_config import get_provider_status
-        providers = get_provider_status()
-    except Exception as e:  # pragma: no cover - defensive; get_provider_status never raises
-        logger.debug(f"Provider status probe failed: {e}")
-        providers = {"error": "unavailable"}
-
     return {
         "status": "ok",
         "mongodb": _mongodb_status(),
         "chroma": _chroma_status(),
-        "providers": providers,
+        "providers": {"ok": bool(_provider_status().get("ok"))},
     }
+
+
+def _provider_status() -> dict:
+    try:
+        from llm_config import get_provider_status
+        return get_provider_status()
+    except Exception as e:  # pragma: no cover - defensive; get_provider_status never raises
+        logger.debug(f"Provider status probe failed: {e}")
+        return {"ok": False, "error": "unavailable"}
+
+
+@app.get("/health/providers")
+def health_providers(user: dict = Depends(get_current_user)):
+    """Which model provider serves each role, and why any was skipped. Needs a login because it
+    describes the server's configuration."""
+    return _provider_status()
 
 
 # ---------------------------------------------------------------------------
@@ -615,6 +642,48 @@ def _chart_fallback_text(chart_id: str) -> str:
     )
 
 
+def _saved_conversation(user_id: str, context_key: Optional[str]) -> List[Any]:
+    """The user's last messages in this chat, for an agent that has no memory of it.
+
+    The agent's memory is in this process and is lost on every restart, while the page restores
+    the conversation from MongoDB. Without this the user sees their chat but the agent doesn't.
+    """
+    if not context_key:
+        return []
+    try:
+        saved = db.get_recent_chat(user_id, context_key, RESTORED_MESSAGES)
+    except Exception as e:
+        logger.warning(f"Could not restore the conversation: {e}")
+        return []
+    return [
+        (HumanMessage if m["role"] == "user" else AIMessage)(content=m["content"])
+        for m in saved if (m.get("content") or "").strip()
+    ]
+
+
+_CITATION_RE = re.compile(r"\[Source:\s*([^\]]+)\]", re.IGNORECASE)
+_LOOKS_LIKE_FILE_RE = re.compile(r"\.(pdf|md|txt)\b", re.IGNORECASE)
+
+
+def _check_citations(answer: str, sources: List[dict]) -> tuple:
+    """Splits what the answer cites into sources it was given and files it was not.
+
+    Returns (cited_sources, unverified_labels). A cited file that was never retrieved means the
+    model made the citation up, which the page should show instead of hiding.
+    """
+    cited, unverified = [], []
+    for label in dict.fromkeys(c.strip() for c in _CITATION_RE.findall(answer)):
+        matches = [s for s in sources if s["name"] in label]
+        page = re.search(r"\bp\.?\s*(\d+)", label)
+        if page:
+            matches = [s for s in matches if s.get("page") == int(page.group(1))]
+        if matches:
+            cited += [s for s in matches if s not in cited]
+        elif _LOOKS_LIKE_FILE_RE.search(label):
+            unverified.append(label)
+    return cited, unverified
+
+
 NO_ANSWER_FALLBACK = (
     "I wasn't able to produce an answer for that request. Please try rephrasing it, or ask "
     "about a specific document or ticker."
@@ -622,9 +691,10 @@ NO_ANSWER_FALLBACK = (
 
 
 @app.post("/chat")
-def chat(request: ChatRequest, req: Request):
+def chat(request: ChatRequest, user: dict = Depends(get_current_user)):
     """
-    Runs one turn of the agent graph and returns {"response": str, "chart_base64": str|None}.
+    Runs one turn of the agent graph and returns {"response", "chart_base64", "sources",
+    "unverified_citations"}.
 
     `response` is guaranteed to be a non-empty string. That guarantee is not cosmetic: when
     a question is answered purely by the charting tool, the model frequently emits nothing
@@ -634,16 +704,24 @@ def chat(request: ChatRequest, req: Request):
     chart is still returned, and a useful sentence is substituted in place of the prose the
     model didn't write.
     """
+    user_id = user["user_id"]
+    _chat_limit.spend(user_id)
     logger.info(
         f"Received chat request for thread '{request.thread_id}' with scope "
         f"'{request.source_filename}'"
     )
 
+    # thread_id comes from the browser, so on its own it would let anyone continue (and read)
+    # someone else's conversation. The user id comes from the signed token.
+    config = {"configurable": {"thread_id": f"{user_id}:{request.thread_id}", "user_id": user_id}}
+    history = []
+    if not agent_app.get_state(config).values.get("messages"):
+        history = _saved_conversation(user_id, request.context_key)
+
     initial_state = {
-        "messages": [HumanMessage(content=request.prompt)],
+        "messages": history + [HumanMessage(content=request.prompt)],
         "source_filename": request.source_filename,
     }
-    config = {"configurable": {"thread_id": request.thread_id}}
 
     try:
         final_state = _run_with_timeout(
@@ -706,13 +784,15 @@ def chat(request: ChatRequest, req: Request):
             f"fallback response (chart present: {chart_base64 is not None})."
         )
 
-    # Persist chat messages if user is authenticated
-    user = get_optional_user(req)
-    if user and request.context_key:
+    sources, unverified = _check_citations(ai_text, (final_state or {}).get("sources") or [])
+    if unverified:
+        logger.warning(f"The answer cites sources that were not retrieved: {unverified}")
+
+    if request.context_key:
         ctx = request.context_key
         try:
             db.save_chat_message(
-                user_id=user["user_id"],
+                user_id=user_id,
                 thread_id=request.thread_id,
                 context_key=ctx,
                 role="user",
@@ -723,8 +803,12 @@ def chat(request: ChatRequest, req: Request):
                 extra["has_chart"] = True
                 if chart_ids:
                     extra["chart_id"] = chart_ids[-1]
+            if sources:
+                extra["sources"] = sources
+            if unverified:
+                extra["unverified_citations"] = unverified
             db.save_chat_message(
-                user_id=user["user_id"],
+                user_id=user_id,
                 thread_id=request.thread_id,
                 context_key=ctx,
                 role="agent",
@@ -736,7 +820,12 @@ def chat(request: ChatRequest, req: Request):
             logger.warning(f"Could not persist chat history: {e}")
 
     logger.info(f"Successfully processed chat response for thread '{request.thread_id}'")
-    return {"response": ai_text, "chart_base64": chart_base64}
+    return {
+        "response": ai_text,
+        "chart_base64": chart_base64,
+        "sources": sources,
+        "unverified_citations": unverified,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -763,18 +852,22 @@ def _retriever():
 
 
 @app.get("/documents")
-def get_documents():
-    """Lists the distinct source filenames currently present in the vector store. Sorted so
+def get_documents(user: dict = Depends(get_current_user)):
+    """Lists the documents this user can read: their own and the shared samples. Sorted so
     the sidebar ordering is stable between reloads -- a Python set's iteration order is not."""
     try:
-        data = _retriever().vectorstore.get(include=["metadatas"])
-        metadatas = data.get("metadatas") or []
-        sources = {
-            m.get("source")
-            for m in metadatas
-            if isinstance(m, dict) and isinstance(m.get("source"), str) and m.get("source")
-        }
-        return {"documents": sorted(sources)}
+        retriever = _retriever()
+        data = retriever.vectorstore.get(
+            where=retriever.visible_filter(user["user_id"]), include=["metadatas"]
+        )
+        sources, own = set(), set()
+        for m in data.get("metadatas") or []:
+            name = (m or {}).get("source")
+            if isinstance(name, str) and name:
+                sources.add(name)
+                if m.get("user_id") == user["user_id"]:
+                    own.add(name)
+        return {"documents": sorted(sources), "deletable": sorted(own)}
     except HTTPException:
         raise
     except Exception as e:
@@ -782,28 +875,26 @@ def get_documents():
         raise _dependency_error(e, "Could not list documents")
 
 
+def _purge(filename: str, user_id: str) -> int:
+    """Removes one user's document from every store. Chunks go first: they are what answers are
+    built from, so a failure later must not leave a "deleted" document still being quoted."""
+    chunks = remove_document(filename, user_id)
+    delete_pdf(filename, user_id)
+    db.delete_document_metadata(filename, user_id)
+    return chunks
+
+
 @app.delete("/documents/{filename}")
-def delete_document(filename: str):
-    """
-    Deletes a specific document across all storage layers: MongoDB metadata,
-    GridFS raw bytes, and ChromaDB vector chunks.
-    """
+def delete_document(filename: str, user: dict = Depends(get_current_user)):
+    """Deletes one of the user's own documents."""
     try:
-        # 1. Delete MongoDB metadata
-        db.delete_document_metadata(filename)
-        
-        # 2. Delete GridFS raw bytes
-        import mongo_storage
-        mongo_storage.delete_pdf(filename)
-        
-        # 3. Delete ChromaDB vector chunks
-        retriever_instance = _retriever()
-        data = retriever_instance.vectorstore.get(where={"source": filename})
-        ids = data.get("ids") or []
-        if ids:
-            retriever_instance.vectorstore.delete(ids=ids)
-            
-        logger.info(f"Successfully deleted document '{filename}' (purged {len(ids)} chunks).")
+        owner = _retriever().owner_of(filename, user["user_id"])
+        if owner == SHARED_OWNER:
+            raise HTTPException(status_code=403, detail="Sample documents can't be deleted.")
+        if owner is None:
+            raise HTTPException(status_code=404, detail=f"You have no document named '{filename}'.")
+        chunks = _purge(filename, user["user_id"])
+        logger.info(f"Deleted '{filename}' ({chunks} chunks).")
         return {"message": f"Document '{filename}' deleted successfully"}
     except HTTPException:
         raise
@@ -813,22 +904,22 @@ def delete_document(filename: str):
 
 
 @app.delete("/documents")
-def clear_database():
-    """Deletes every chunk from the vector store. Deliberately leaves MongoDB's metadata and
-    GridFS copies alone -- see the note in the response message."""
+def clear_documents(user: dict = Depends(get_current_user)):
+    """Deletes all of the user's own documents, everywhere they are stored."""
     try:
-        retriever_instance = _retriever()
-        data = retriever_instance.vectorstore.get()
-        ids = data.get("ids") or []
-        if ids:
-            retriever_instance.vectorstore.delete(ids=ids)
-        logger.info(f"Successfully cleared {len(ids)} chunk(s) from the vector store.")
-        return {"message": "Database cleared successfully"}
+        user_id = user["user_id"]
+        data = _retriever().vectorstore.get(where={"user_id": user_id}, include=["metadatas"])
+        names = {(m or {}).get("source") for m in data.get("metadatas") or []} - {None}
+        for name in names:
+            _purge(name, user_id)
+        db.delete_all_document_metadata(user_id)
+        logger.info(f"Cleared {len(names)} document(s).")
+        return {"message": f"Deleted {len(names)} document{'' if len(names) == 1 else 's'}"}
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"Error clearing database: {e}", exc_info=True)
-        raise _dependency_error(e, "Could not clear the database")
+        logger.error(f"Error clearing documents: {e}", exc_info=True)
+        raise _dependency_error(e, "Could not clear your documents")
 
 
 class SuggestedQuestions(BaseModel):
@@ -870,7 +961,8 @@ def _normalise_questions(result: Any, filename: str) -> List[str]:
 
 @app.get("/suggest_questions")
 def suggest_questions(
-    filename: str = Query(..., min_length=1, description="The name of the document")
+    filename: str = Query(..., min_length=1, description="The name of the document"),
+    user: dict = Depends(get_current_user),
 ):
     """
     Suggests two starter questions for a specific uploaded document.
@@ -881,9 +973,9 @@ def suggest_questions(
     to the client as "the server is broken". Every endpoint in this module now re-raises
     HTTPException first for the same reason.
     """
+    _chat_limit.spend(user["user_id"])
     try:
-        data = _retriever().vectorstore.get(where={"source": filename}, include=["documents"])
-        docs = data.get("documents") or []
+        docs = _retriever().chunks_of(filename, user["user_id"])
     except HTTPException:
         raise
     except Exception as e:
@@ -896,7 +988,7 @@ def suggest_questions(
     # Take the first 3 chunks to give the LLM some context
     context_text = "\n\n".join(str(doc) for doc in docs[:3])
 
-    prompt = f"""You are a senior financial advisor. Based on the following excerpts from '{filename}', generate exactly 2 highly insightful, strategic questions that an investor might want to ask about this document.
+    prompt = f"""You are a financial research assistant. Based on the following excerpts from '{filename}', generate exactly 2 highly insightful, strategic questions that an investor might want to ask about this document.
 The questions should be specific to the data or topics mentioned in the text.
 Do not ask generic questions.
 
@@ -1001,7 +1093,7 @@ def _decode_text_upload(content: bytes, filename: str) -> str:
 
 
 @app.post("/ingest")
-def ingest_document(file: UploadFile = File(...)):
+def ingest_document(file: UploadFile = File(...), user: dict = Depends(get_current_user)):
     """
     Chunks, embeds and stores an uploaded document, returning {"message", "chunk_count"}.
 
@@ -1011,6 +1103,7 @@ def ingest_document(file: UploadFile = File(...)):
     document unsearchable. So a MongoDB outage degrades this endpoint (with the caveat
     surfaced in `message`) instead of failing an ingestion that otherwise fully succeeded.
     """
+    _ingest_limit.spend(user["user_id"])
     filename = _sanitise_upload_filename(getattr(file, "filename", None))
     logger.info(f"Received document for ingestion: {filename}")
 
@@ -1070,7 +1163,7 @@ def ingest_document(file: UploadFile = File(...)):
         # so vision_tool.py can re-render specific pages later, and so uploads survive
         # a Render redeploy or running more than one backend instance.
         try:
-            save_pdf(filename, content)
+            save_pdf(filename, content, user["user_id"])
         except Exception as e:
             logger.warning(f"Could not store original PDF bytes for {filename}: {e}")
             warnings.append("the original PDF could not be archived, so page-level visual "
@@ -1083,7 +1176,7 @@ def ingest_document(file: UploadFile = File(...)):
     source_meta = {"source": filename}
 
     try:
-        _, chunk_count = process_and_ingest(text_content, source_meta)
+        _, chunk_count = process_and_ingest(text_content, source_meta, user["user_id"])
     except HTTPException:
         raise
     except Exception as e:
@@ -1096,6 +1189,7 @@ def ingest_document(file: UploadFile = File(...)):
             content_type="pdf" if is_pdf else "markdown",
             chunk_count=chunk_count,
             has_original_file=is_pdf,
+            user_id=user["user_id"],
         )
     except Exception as e:
         # The chunks are already searchable at this point; failing the request now would be
@@ -1126,7 +1220,7 @@ class FeedbackRequest(BaseModel):
 
 
 @app.post("/feedback")
-def submit_feedback(request: FeedbackRequest, req: Request):
+def submit_feedback(request: FeedbackRequest, user: dict = Depends(get_current_user)):
     """
     Records a thumbs up/down on a specific answer. This is the feedback loop referenced in
     the README: reviewing a stream of (question, answer, rating, comment) rows over time is
@@ -1136,9 +1230,6 @@ def submit_feedback(request: FeedbackRequest, req: Request):
     if request.rating not in ("up", "down"):
         raise HTTPException(status_code=422, detail="rating must be 'up' or 'down'")
 
-    user = get_optional_user(req)
-    user_id = user["user_id"] if user else None
-
     try:
         db.record_feedback(
             thread_id=request.thread_id,
@@ -1147,7 +1238,7 @@ def submit_feedback(request: FeedbackRequest, req: Request):
             answer=request.answer,
             rating=request.rating,
             comment=request.comment,
-            user_id=user_id,
+            user_id=user["user_id"],
         )
         return {"message": "Feedback recorded"}
     except HTTPException:
@@ -1158,7 +1249,7 @@ def submit_feedback(request: FeedbackRequest, req: Request):
 
 
 @app.get("/documents/stats")
-def document_stats():
+def document_stats(user: dict = Depends(get_current_user)):
     """Returns per-document metadata (chunk counts, upload times, whether vision analysis
     is available) from MongoDB -- distinct from /documents, which only lists filenames
     present in ChromaDB. FastAPI's default JSON encoding handles the datetime objects Mongo
@@ -1170,7 +1261,7 @@ def document_stats():
     "you have no documents".
     """
     try:
-        return {"documents": db.get_all_documents()}
+        return {"documents": db.get_all_documents(user["user_id"])}
     except HTTPException:
         raise
     except Exception as e:
@@ -1241,8 +1332,6 @@ def get_chat_history(context_key: str, user: dict = Depends(get_current_user)):
         messages = db.get_chat_history(user["user_id"], context_key)
         for m in messages:
             if m.get("extra") and m["extra"].get("chart_id"):
-                import base64
-                from mongo_storage import load_chart
                 chart_bytes = load_chart(m["extra"]["chart_id"])
                 if chart_bytes:
                     m["extra"]["chart_base64"] = base64.b64encode(chart_bytes).decode("utf-8")

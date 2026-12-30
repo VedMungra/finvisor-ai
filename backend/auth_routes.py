@@ -10,21 +10,31 @@ stores the token and immediately has the user profile without a second round tri
 """
 import logging
 import re
-from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Depends, Request
+from fastapi import APIRouter, HTTPException, Depends
 from pydantic import BaseModel, Field, field_validator
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
-from auth import hash_password, verify_password, create_access_token, get_current_user
+from auth import (
+    MAX_PASSWORD_BYTES,
+    create_access_token,
+    get_current_user,
+    hash_password,
+    verify_password,
+    waste_time_like_a_real_check,
+)
+from rate_limit import RateLimiter
 import db
 
 logger = logging.getLogger("AuthRoutes")
 
 router = APIRouter(tags=["auth"])
 
-# At least 8 characters, at least one letter and one digit. Deliberately not more restrictive
-# than this -- overly complex rules (must have uppercase, symbol, etc.) don't measurably improve
-# security but do measurably increase password-reset support load.
+# Failed logins per email address.
+_failed_logins = RateLimiter(limit=10, window_seconds=300, what="failed sign-in attempts")
+
+# Length is the only rule. Rules about symbols or capitals push people towards predictable
+# passwords without making them much harder to guess.
 _PASSWORD_MIN_LENGTH = 8
 
 # Simple email format check. Full RFC 5322 validation is overkill for a self-hosted tool;
@@ -43,6 +53,13 @@ class RegisterRequest(BaseModel):
         value = value.strip().lower()
         if not _EMAIL_RE.match(value):
             raise ValueError("Invalid email format.")
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str) -> str:
+        if len(value.encode("utf-8")) > MAX_PASSWORD_BYTES:
+            raise ValueError(f"Password is too long (max {MAX_PASSWORD_BYTES} bytes).")
         return value
 
     @field_validator("username")
@@ -97,11 +114,17 @@ def register(request: RegisterRequest):
             email=request.email,
             hashed_password=hashed,
         )
+    except DuplicateKeyError:
+        # Two sign-ups for the same email can both pass the check above; the unique index
+        # decides which one wins.
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+    except PyMongoError:
+        raise
     except Exception as e:
         logger.error(f"Failed to create user: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail="Could not create account. Please try again.")
 
-    logger.info(f"New user registered: {request.email}")
+    logger.info(f"New user registered: {user_doc['_id']}")
     return _user_response(user_doc)
 
 
@@ -113,14 +136,19 @@ def login(request: LoginRequest):
     The error message is deliberately vague ("Invalid email or password") to avoid confirming
     whether an email is registered -- enumeration attacks shouldn't be free.
     """
+    _failed_logins.check(request.email)
     user_doc = db.get_user_by_email(request.email)
-    if not user_doc:
+    if user_doc:
+        valid = verify_password(request.password, user_doc["hashed_password"])
+    else:
+        waste_time_like_a_real_check(request.password)
+        valid = False
+    if not valid:
+        _failed_logins.hit(request.email)
         raise HTTPException(status_code=401, detail="Invalid email or password.")
 
-    if not verify_password(request.password, user_doc["hashed_password"]):
-        raise HTTPException(status_code=401, detail="Invalid email or password.")
-
-    logger.info(f"User logged in: {request.email}")
+    _failed_logins.reset(request.email)
+    logger.info(f"User logged in: {user_doc['_id']}")
     return _user_response(user_doc)
 
 

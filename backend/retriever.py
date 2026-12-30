@@ -78,6 +78,9 @@ CHROMA_DB_DIR = os.path.abspath(os.path.expanduser(os.getenv("CHROMA_DB_DIR") or
 # relative-path issue above.
 COLLECTION_NAME = "tech_documents"
 
+# Owner of the bundled sample documents (the same value as db.SHARED_OWNER).
+SHARED_OWNER = "shared"
+
 # Bi-Encoder for Stage 1 retrieval
 EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
 # Cross-Encoder for Stage 2 reranking
@@ -164,12 +167,58 @@ class TwoStageRetriever:
         # don't have to construct an LLM just to run a search.
         self.llm = llm
 
+        self._adopt_unowned_chunks()
+
         # Load Stage 2: Cross-Encoder Reranker
         self.cross_encoder = get_cross_encoder_model()
 
-    def _source_exists(self, source_filename: str) -> bool:
+    # -- Ownership ---------------------------------------------------------------------------
+    # Every chunk has a `user_id`: its uploader, or SHARED_OWNER for the bundled samples. All
+    # reads go through visible_filter() so that one user's documents can't reach another's
+    # answers.
+
+    def _adopt_unowned_chunks(self) -> None:
+        """Marks chunks stored before ownership existed as shared, so they stay readable."""
+        try:
+            data = self.vectorstore.get(include=["metadatas"])
+            stale = [
+                (i, {**(m or {}), "user_id": SHARED_OWNER})
+                for i, m in zip(data["ids"], data["metadatas"])
+                if not (m or {}).get("user_id")
+            ]
+            if stale:
+                ids, metadatas = zip(*stale)
+                self.vectorstore._collection.update(ids=list(ids), metadatas=list(metadatas))
+                logger.info(f"Marked {len(stale)} existing chunk(s) as shared documents.")
+        except Exception as e:
+            logger.error(f"Could not assign owners to existing chunks: {e}", exc_info=True)
+
+    def owner_of(self, source_filename: str, user_id: str) -> Optional[str]:
+        """Whose copy of a document this user means: their own first, then the shared one."""
+        for owner in (user_id, SHARED_OWNER):
+            if self._source_exists(source_filename, owner):
+                return owner
+        return None
+
+    def visible_filter(self, user_id: str, source_filename: Optional[str] = None) -> dict:
+        """Chroma `where` clause for what a user may read, optionally within one document."""
+        if source_filename:
+            owner = self.owner_of(source_filename, user_id) or user_id
+            return {"$and": [{"user_id": owner}, {"source": source_filename}]}
+        return {"user_id": {"$in": [user_id, SHARED_OWNER]}}
+
+    def chunks_of(self, source_filename: str, user_id: str) -> list[str]:
+        """The text of every chunk of a document this user can read, in document order."""
+        data = self.vectorstore.get(
+            where=self.visible_filter(user_id, source_filename), include=["documents", "metadatas"]
+        )
+        rows = list(zip(data.get("documents") or [], data.get("metadatas") or []))
+        rows.sort(key=lambda row: (row[1] or {}).get("position", 0))
+        return [text for text, _ in rows]
+
+    def _source_exists(self, source_filename: str, user_id: str) -> bool:
         """
-        Reports whether any chunk in the collection carries this `source` metadata value.
+        Reports whether this owner has any chunk with this `source` metadata value.
 
         Why this is worth a second query: Chroma's similarity_search with a metadata filter
         returns an empty list both when the document isn't in the store at all and when it
@@ -180,14 +229,19 @@ class TwoStageRetriever:
         embeddings fetched), and it only runs on the empty-result path.
         """
         try:
-            hit = self.vectorstore.get(where={"source": source_filename}, limit=1, include=[])
+            hit = self.vectorstore.get(
+                where={"$and": [{"user_id": user_id}, {"source": source_filename}]},
+                limit=1, include=[],
+            )
             return bool(hit.get("ids"))
         except Exception as e:
             # Never let a diagnostic lookup change the outcome of a retrieval.
             logger.warning(f"Could not check whether source '{source_filename}' exists: {e}")
             return False
 
-    def invoke(self, query: str, source_filename: Optional[str] = None) -> list[Document]:
+    def invoke(
+        self, query: str, source_filename: Optional[str] = None, user_id: str = SHARED_OWNER
+    ) -> list[Document]:
         """
         Runs the two-stage retrieval and returns at most k_final documents.
 
@@ -199,7 +253,7 @@ class TwoStageRetriever:
         into an empty (or un-reranked) result rather than propagated.
         """
         search_text = query
-        filter_kwargs = {"source": source_filename} if source_filename else None
+        filter_kwargs = self.visible_filter(user_id, source_filename)
 
         logger.info(f"Retriever searching for: '{search_text}' with filter: {filter_kwargs}")
 
@@ -217,7 +271,7 @@ class TwoStageRetriever:
         if not docs:
             # Distinguish "that document was never ingested" from "that document has nothing
             # relevant to say about this question" -- see _source_exists.
-            if source_filename and not self._source_exists(source_filename):
+            if source_filename and self.owner_of(source_filename, user_id) is None:
                 logger.warning(
                     f"No chunks exist for source '{source_filename}' in collection "
                     f"'{COLLECTION_NAME}' at '{CHROMA_DB_DIR}'. The document was either never "
@@ -268,8 +322,6 @@ def get_retriever(llm=None, k_initial: int = 10, k_final: int = 3):
 # owns the vector store in the first place -- removes the cycle entirely, and lets both
 # agent.py and ingest.py import it from one place.
 #
-# agent.get_retriever_instance() remains the public name api.py imports; agent.py is free to
-# re-export this one.
 _retriever_instance = None
 _retriever_lock = threading.Lock()
 

@@ -6,3 +6,4 @@ chroma_db/
 uploaded_docs/
 *.out
 finvisor.db
+tests/
